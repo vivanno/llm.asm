@@ -53,6 +53,30 @@ There is no dynamic section in this file.
 
 ## Running & Deploying
 
+
+### Option A0: Local one-command launcher (no root)
+
+From the repository root, after building the kernel:
+
+```bash
+./scripts/run_os_vm.sh
+```
+
+The launcher uses system `qemu-system-x86_64` when available, otherwise the
+local runtime under `.tools/qemu`. It boots the kernel and model directly,
+uses KVM when `/dev/kvm` is accessible, and falls back to TCG otherwise. The
+interactive console is COM1 on the current terminal:
+
+```text
+asm-llm> Bonjour
+...
+asm-llm> /quit
+Powering off bare-metal VM...
+```
+
+Options: `--smp N`, `--ram SIZE`, `--tcg`, `--kvm`, `--model PATH`, and
+`--kernel PATH`. No disk image or ISO is required for this mode.
+
 ### Option A: Instant QEMU KVM Boot (~85 ms)
 
 Boot directly in the terminal over COM1 serial (`-nographic`):
