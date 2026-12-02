@@ -1,0 +1,841 @@
+{
+  "params": {
+    "n_prompt": 512,
+    "decode_tokens": 64,
+    "batch": 52,
+    "threads": [
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12
+    ],
+    "reps": 3,
+    "warmup": 1,
+    "cpu_list": "0-11",
+    "model": "/home/vivanno/Documents/ChatGPT/llama.asm/models/qwen3-0.6b-q8_0.asmbin",
+    "gguf": "/home/vivanno/Documents/ChatGPT/llama.asm/models/llama.cpp/Qwen3-0.6B-Q8_0.gguf",
+    "asm": "build-pa/asm-llm",
+    "baseline_asm": "build-clean/asm-llm",
+    "engines": [
+      "asm",
+      "baseline",
+      "llama"
+    ]
+  },
+  "summary": {
+    "1": {
+      "asm": {
+        "prefill_median": 81.16,
+        "decode_median": 24.99
+      },
+      "baseline": {
+        "prefill_median": 80.89,
+        "decode_median": 25.14
+      },
+      "llama": {
+        "prefill_median": 73.21,
+        "decode_median": 23.59
+      }
+    },
+    "2": {
+      "asm": {
+        "prefill_median": 156.22,
+        "decode_median": 35.41
+      },
+      "baseline": {
+        "prefill_median": 154.16,
+        "decode_median": 35.5
+      },
+      "llama": {
+        "prefill_median": 141.52,
+        "decode_median": 37.85
+      }
+    },
+    "3": {
+      "asm": {
+        "prefill_median": 223.85,
+        "decode_median": 37.89
+      },
+      "baseline": {
+        "prefill_median": 218.33,
+        "decode_median": 37.76
+      },
+      "llama": {
+        "prefill_median": 199.84,
+        "decode_median": 41.59
+      }
+    },
+    "4": {
+      "asm": {
+        "prefill_median": 286.81,
+        "decode_median": 40.34
+      },
+      "baseline": {
+        "prefill_median": 277.15,
+        "decode_median": 40.13
+      },
+      "llama": {
+        "prefill_median": 190.19,
+        "decode_median": 43.46
+      }
+    },
+    "5": {
+      "asm": {
+        "prefill_median": 345.43,
+        "decode_median": 39.23
+      },
+      "baseline": {
+        "prefill_median": 328.59,
+        "decode_median": 39.3
+      },
+      "llama": {
+        "prefill_median": 241.19,
+        "decode_median": 34.8
+      }
+    },
+    "6": {
+      "asm": {
+        "prefill_median": 387.95,
+        "decode_median": 38.1
+      },
+      "baseline": {
+        "prefill_median": 373.88,
+        "decode_median": 39.7
+      },
+      "llama": {
+        "prefill_median": 275.65,
+        "decode_median": 42.35
+      }
+    },
+    "7": {
+      "asm": {
+        "prefill_median": 257.17,
+        "decode_median": 35.36
+      },
+      "baseline": {
+        "prefill_median": 252.62,
+        "decode_median": 35.64
+      },
+      "llama": {
+        "prefill_median": 242.61,
+        "decode_median": 43.2
+      }
+    },
+    "8": {
+      "asm": {
+        "prefill_median": 288.95,
+        "decode_median": 38.08
+      },
+      "baseline": {
+        "prefill_median": 280.0,
+        "decode_median": 38.0
+      },
+      "llama": {
+        "prefill_median": 272.92,
+        "decode_median": 44.85
+      }
+    },
+    "9": {
+      "asm": {
+        "prefill_median": 320.01,
+        "decode_median": 36.66
+      },
+      "baseline": {
+        "prefill_median": 304.09,
+        "decode_median": 37.62
+      },
+      "llama": {
+        "prefill_median": 297.28,
+        "decode_median": 46.57
+      }
+    },
+    "10": {
+      "asm": {
+        "prefill_median": 352.56,
+        "decode_median": 38.0
+      },
+      "baseline": {
+        "prefill_median": 329.12,
+        "decode_median": 38.4
+      },
+      "llama": {
+        "prefill_median": 268.38,
+        "decode_median": 38.91
+      }
+    },
+    "11": {
+      "asm": {
+        "prefill_median": 390.4,
+        "decode_median": 37.76
+      },
+      "baseline": {
+        "prefill_median": 363.33,
+        "decode_median": 38.04
+      },
+      "llama": {
+        "prefill_median": 288.02,
+        "decode_median": 39.39
+      }
+    },
+    "12": {
+      "asm": {
+        "prefill_median": 420.49,
+        "decode_median": 38.4
+      },
+      "baseline": {
+        "prefill_median": 376.16,
+        "decode_median": 38.07
+      },
+      "llama": {
+        "prefill_median": 298.74,
+        "decode_median": 40.63
+      }
+    }
+  },
+  "results": {
+    "1": {
+      "asm": {
+        "prefill": [
+          80.43,
+          81.16,
+          81.22
+        ],
+        "decode": [
+          24.99,
+          24.98,
+          25.26
+        ],
+        "decode_tokens": [
+          64,
+          64,
+          64
+        ]
+      },
+      "baseline": {
+        "prefill": [
+          80.89,
+          80.73,
+          82.58
+        ],
+        "decode": [
+          25.14,
+          24.96,
+          25.23
+        ],
+        "decode_tokens": [
+          64,
+          64,
+          64
+        ]
+      },
+      "llama": {
+        "prefill": [
+          72.98,
+          73.21,
+          73.63
+        ],
+        "decode": [
+          23.59,
+          23.75,
+          23.55
+        ],
+        "decode_tokens": [
+          64,
+          64,
+          64
+        ]
+      }
+    },
+    "2": {
+      "asm": {
+        "prefill": [
+          156.53,
+          155.67,
+          156.22
+        ],
+        "decode": [
+          35.41,
+          35.4,
+          35.7
+        ],
+        "decode_tokens": [
+          64,
+          64,
+          64
+        ]
+      },
+      "baseline": {
+        "prefill": [
+          154.03,
+          154.16,
+          155.11
+        ],
+        "decode": [
+          35.53,
+          35.5,
+          35.5
+        ],
+        "decode_tokens": [
+          64,
+          64,
+          64
+        ]
+      },
+      "llama": {
+        "prefill": [
+          142.0,
+          141.52,
+          140.7
+        ],
+        "decode": [
+          38.26,
+          37.65,
+          37.85
+        ],
+        "decode_tokens": [
+          64,
+          64,
+          64
+        ]
+      }
+    },
+    "3": {
+      "asm": {
+        "prefill": [
+          223.85,
+          222.58,
+          224.22
+        ],
+        "decode": [
+          37.89,
+          37.83,
+          38.13
+        ],
+        "decode_tokens": [
+          64,
+          64,
+          64
+        ]
+      },
+      "baseline": {
+        "prefill": [
+          220.93,
+          218.33,
+          216.53
+        ],
+        "decode": [
+          37.71,
+          37.76,
+          37.91
+        ],
+        "decode_tokens": [
+          64,
+          64,
+          64
+        ]
+      },
+      "llama": {
+        "prefill": [
+          200.13,
+          199.7,
+          199.84
+        ],
+        "decode": [
+          41.58,
+          41.59,
+          42.08
+        ],
+        "decode_tokens": [
+          64,
+          64,
+          64
+        ]
+      }
+    },
+    "4": {
+      "asm": {
+        "prefill": [
+          285.43,
+          288.86,
+          286.81
+        ],
+        "decode": [
+          40.4,
+          40.33,
+          40.34
+        ],
+        "decode_tokens": [
+          64,
+          64,
+          64
+        ]
+      },
+      "baseline": {
+        "prefill": [
+          277.65,
+          277.15,
+          276.38
+        ],
+        "decode": [
+          40.13,
+          39.52,
+          40.57
+        ],
+        "decode_tokens": [
+          64,
+          64,
+          64
+        ]
+      },
+      "llama": {
+        "prefill": [
+          212.33,
+          190.19,
+          189.68
+        ],
+        "decode": [
+          34.65,
+          43.46,
+          43.56
+        ],
+        "decode_tokens": [
+          64,
+          64,
+          64
+        ]
+      }
+    },
+    "5": {
+      "asm": {
+        "prefill": [
+          346.72,
+          345.43,
+          344.06
+        ],
+        "decode": [
+          39.08,
+          39.23,
+          39.47
+        ],
+        "decode_tokens": [
+          64,
+          64,
+          64
+        ]
+      },
+      "baseline": {
+        "prefill": [
+          328.59,
+          329.54,
+          327.92
+        ],
+        "decode": [
+          39.36,
+          39.3,
+          30.59
+        ],
+        "decode_tokens": [
+          64,
+          64,
+          64
+        ]
+      },
+      "llama": {
+        "prefill": [
+          255.84,
+          199.59,
+          241.19
+        ],
+        "decode": [
+          34.64,
+          34.8,
+          36.35
+        ],
+        "decode_tokens": [
+          64,
+          64,
+          64
+        ]
+      }
+    },
+    "6": {
+      "asm": {
+        "prefill": [
+          384.71,
+          399.72,
+          387.95
+        ],
+        "decode": [
+          35.24,
+          39.48,
+          38.1
+        ],
+        "decode_tokens": [
+          64,
+          64,
+          64
+        ]
+      },
+      "baseline": {
+        "prefill": [
+          375.6,
+          354.67,
+          373.88
+        ],
+        "decode": [
+          39.7,
+          38.17,
+          39.72
+        ],
+        "decode_tokens": [
+          64,
+          64,
+          64
+        ]
+      },
+      "llama": {
+        "prefill": [
+          277.04,
+          245.06,
+          275.65
+        ],
+        "decode": [
+          42.35,
+          35.13,
+          42.57
+        ],
+        "decode_tokens": [
+          64,
+          64,
+          64
+        ]
+      }
+    },
+    "7": {
+      "asm": {
+        "prefill": [
+          254.33,
+          257.17,
+          257.86
+        ],
+        "decode": [
+          36.3,
+          35.12,
+          35.36
+        ],
+        "decode_tokens": [
+          64,
+          64,
+          64
+        ]
+      },
+      "baseline": {
+        "prefill": [
+          253.88,
+          252.33,
+          252.62
+        ],
+        "decode": [
+          35.25,
+          36.67,
+          35.64
+        ],
+        "decode_tokens": [
+          64,
+          64,
+          64
+        ]
+      },
+      "llama": {
+        "prefill": [
+          243.49,
+          242.12,
+          242.61
+        ],
+        "decode": [
+          43.2,
+          43.22,
+          35.94
+        ],
+        "decode_tokens": [
+          64,
+          64,
+          64
+        ]
+      }
+    },
+    "8": {
+      "asm": {
+        "prefill": [
+          288.95,
+          293.81,
+          286.33
+        ],
+        "decode": [
+          38.08,
+          37.89,
+          38.1
+        ],
+        "decode_tokens": [
+          64,
+          64,
+          64
+        ]
+      },
+      "baseline": {
+        "prefill": [
+          280.74,
+          280.0,
+          277.63
+        ],
+        "decode": [
+          38.05,
+          37.44,
+          38.0
+        ],
+        "decode_tokens": [
+          64,
+          64,
+          64
+        ]
+      },
+      "llama": {
+        "prefill": [
+          280.42,
+          272.92,
+          240.06
+        ],
+        "decode": [
+          46.51,
+          44.85,
+          38.99
+        ],
+        "decode_tokens": [
+          64,
+          64,
+          64
+        ]
+      }
+    },
+    "9": {
+      "asm": {
+        "prefill": [
+          320.01,
+          322.05,
+          318.46
+        ],
+        "decode": [
+          36.66,
+          37.98,
+          36.26
+        ],
+        "decode_tokens": [
+          64,
+          64,
+          64
+        ]
+      },
+      "baseline": {
+        "prefill": [
+          304.09,
+          299.43,
+          306.03
+        ],
+        "decode": [
+          36.89,
+          37.91,
+          37.62
+        ],
+        "decode_tokens": [
+          64,
+          64,
+          64
+        ]
+      },
+      "llama": {
+        "prefill": [
+          298.47,
+          296.62,
+          297.28
+        ],
+        "decode": [
+          47.0,
+          46.17,
+          46.57
+        ],
+        "decode_tokens": [
+          64,
+          64,
+          64
+        ]
+      }
+    },
+    "10": {
+      "asm": {
+        "prefill": [
+          346.1,
+          352.56,
+          353.02
+        ],
+        "decode": [
+          38.58,
+          37.78,
+          38.0
+        ],
+        "decode_tokens": [
+          64,
+          64,
+          64
+        ]
+      },
+      "baseline": {
+        "prefill": [
+          327.08,
+          329.12,
+          335.1
+        ],
+        "decode": [
+          38.4,
+          38.7,
+          38.39
+        ],
+        "decode_tokens": [
+          64,
+          64,
+          64
+        ]
+      },
+      "llama": {
+        "prefill": [
+          326.89,
+          268.38,
+          245.23
+        ],
+        "decode": [
+          38.91,
+          38.77,
+          47.42
+        ],
+        "decode_tokens": [
+          64,
+          64,
+          64
+        ]
+      }
+    },
+    "11": {
+      "asm": {
+        "prefill": [
+          397.26,
+          390.4,
+          390.0
+        ],
+        "decode": [
+          38.96,
+          37.53,
+          37.76
+        ],
+        "decode_tokens": [
+          64,
+          64,
+          64
+        ]
+      },
+      "baseline": {
+        "prefill": [
+          363.56,
+          363.02,
+          363.33
+        ],
+        "decode": [
+          37.95,
+          38.26,
+          38.04
+        ],
+        "decode_tokens": [
+          64,
+          64,
+          64
+        ]
+      },
+      "llama": {
+        "prefill": [
+          288.02,
+          270.54,
+          352.41
+        ],
+        "decode": [
+          39.29,
+          40.39,
+          39.39
+        ],
+        "decode_tokens": [
+          64,
+          64,
+          64
+        ]
+      }
+    },
+    "12": {
+      "asm": {
+        "prefill": [
+          422.37,
+          420.49,
+          420.24
+        ],
+        "decode": [
+          38.24,
+          38.46,
+          38.4
+        ],
+        "decode_tokens": [
+          64,
+          64,
+          64
+        ]
+      },
+      "baseline": {
+        "prefill": [
+          376.16,
+          293.78,
+          382.61
+        ],
+        "decode": [
+          38.68,
+          38.07,
+          37.81
+        ],
+        "decode_tokens": [
+          64,
+          64,
+          64
+        ]
+      },
+      "llama": {
+        "prefill": [
+          374.6,
+          298.74,
+          288.47
+        ],
+        "decode": [
+          48.08,
+          40.35,
+          40.63
+        ],
+        "decode_tokens": [
+          64,
+          64,
+          64
+        ]
+      }
+    }
+  }
+}

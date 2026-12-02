@@ -69,7 +69,14 @@ P1_SHARED_OBJS := \
 	$(BUILD)/matmul.o \
 	$(BUILD)/threads.o \
 	$(BUILD)/tokenizer.o \
-	$(BUILD)/transformer.o
+	$(BUILD)/transformer.o \
+	$(BUILD)/prefill_batch.o
+
+ifeq ($(FAST_Q8),1)
+ifeq ($(AVX1),0)
+P1_SHARED_OBJS += $(BUILD)/matmul_batch.o
+endif
+endif
 
 P1_OBJS := $(P1_SHARED_OBJS) $(BUILD)/main.o
 
@@ -115,12 +122,26 @@ TRAIN_OBJS := \
 	$(TRAIN_BUILD)/tui.o \
 	$(TRAIN_BUILD)/main.o
 
-.PHONY: all inference test-math check os os-check os-iso os-run isa-check train train-check check-all export-check clean
+.PHONY: all inference test-math check os os-check os-iso os-run isa-check train train-check check-all export-check clean bench-prefill bench-prefill-quick bench-threads
 
 all: inference $(TEST) os train
 
 # --- Phase 1 Targets ---
 inference: $(TARGET)
+
+bench-prefill: $(TARGET)
+	python3 scripts/bench_prefill.py --asm $(TARGET) --model $(MODEL) \
+		--threads 1,2,4,6,12 --decode-tokens 0 --reps 3 --warmup 1
+
+bench-prefill-quick: $(TARGET)
+	python3 scripts/bench_prefill.py --asm $(TARGET) --model $(MODEL) \
+		--threads 6 --decode-tokens 0 --reps 2 --warmup 1
+
+# Full thread-scaling matrix: prefill + decode, 1..12 threads.
+bench-threads: $(TARGET)
+	python3 scripts/bench_prefill.py --asm $(TARGET) --model $(MODEL) \
+		--threads 1-12 --decode-tokens 64 --reps 3 --warmup 1 \
+		--json build/bench_threads.json
 
 test-math: $(TEST)
 

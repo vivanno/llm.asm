@@ -47,6 +47,7 @@ extern dot_f32_avx2
 extern saxpy_f32_avx2
 
 extern tp_matmul_q8_0
+extern sys_write_all
 %if FAST_Q8
 extern tp_gqa_attn
 %endif
@@ -58,6 +59,7 @@ global g_model_err
 global model_init
 global model_free
 global transformer_forward
+global g_dbg_fd
 %if FAST_Q8
 global gqa_attn_range
 %endif
@@ -1082,6 +1084,15 @@ transformer_forward:
     mov     rdx, [rbx + CTX_DIM]
     call    vec_add_avx2
 
+    ; optional hidden-state dump
+    mov     edi, [rel g_dbg_fd]
+    test    edi, edi
+    jle     .no_dbg_dump
+    mov     rsi, [rbx + CTX_BUF_X]
+    mov     rdx, [rbx + CTX_DIM]
+    shl     rdx, 2
+    call    sys_write_all
+.no_dbg_dump:
     inc     qword [rsp + 16]
     jmp     .layer_lp
 
@@ -1293,3 +1304,4 @@ section .bss
 alignb 64
 g_ctx: resb CTX_SIZE
 g_model_err: resq 1                    ; message of the last model_init -5
+g_dbg_fd: resd 1

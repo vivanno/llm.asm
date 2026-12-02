@@ -33,8 +33,11 @@ extern tok_build_chat_prompt
 extern tok_write_stdout
 extern model_init
 extern g_model_err
+extern g_dbg_fd
 extern model_free
 extern transformer_forward
+extern transformer_prefill_batch
+extern transformer_prepare_prefill
 
 ; CPUID.1:ECX bits the build needs; OSXSAVE(27) and AVX(28) in both builds
 %if AVX1
@@ -89,6 +92,7 @@ _start:
     mov     qword [rel opt_max_tok], 128
     mov     qword [rel opt_threads], 0  ; 0 = auto-detect available CPUs
     mov     qword [rel opt_ctx_len], 2048
+    mov     qword [rel opt_prefill_batch], 52
     mov     dword [rel opt_think], 0
     mov     dword [rel opt_raw], 0
     mov     dword [rel opt_chat], 0
@@ -97,6 +101,7 @@ _start:
     mov     qword [rel g_chat_pos], 0
     mov     qword [rel opt_tokens_csv], 0
     mov     qword [rel opt_dump_logits], 0
+    mov     qword [rel opt_dump_x], 0
     mov     dword [rel opt_temp], 0     ; 0.0f = greedy argmax
     mov     eax, 0x3F733333             ; 0.95f
     mov     [rel opt_topp], eax
@@ -173,13 +178,39 @@ _start:
     lea     rsi, [rel flg_c]
     call    str_eq
     test    eax, eax
-    jz      .chk_think
+    jz      .chk_b
     inc     rbx
     cmp     rbx, r12
     jae     .usage
     mov     rdi, [r13 + rbx*8]
     call    parse_u64
     mov     [rel opt_ctx_len], rax
+    jmp     .arg_next
+
+.chk_b:
+    mov     rdi, r14
+    lea     rsi, [rel flg_b]
+    call    str_eq
+    test    eax, eax
+    jz      .chk_pb
+    jmp     .set_b
+.chk_pb:
+    mov     rdi, r14
+    lea     rsi, [rel flg_pb]
+    call    str_eq
+    test    eax, eax
+    jz      .chk_think
+.set_b:
+    inc     rbx
+    cmp     rbx, r12
+    jae     .usage
+    mov     rdi, [r13 + rbx*8]
+    call    parse_u64
+    cmp     rax, 512
+    jbe     .b_ok
+    mov     eax, 512
+.b_ok:
+    mov     [rel opt_prefill_batch], rax
     jmp     .arg_next
 
 .chk_think:
@@ -277,8 +308,21 @@ _start:
     lea     rsi, [rel flg_ptoks]
     call    str_eq
     test    eax, eax
-    jz      .chk_chat
+    jz      .chk_dumpx
     mov     dword [rel opt_print_toks], 1
+    jmp     .arg_next
+
+.chk_dumpx:
+    mov     rdi, r14
+    lea     rsi, [rel flg_dumpx]
+    call    str_eq
+    test    eax, eax
+    jz      .chk_chat
+    inc     rbx
+    cmp     rbx, r12
+    jae     .usage
+    mov     rax, [r13 + rbx*8]
+    mov     [rel opt_dump_x], rax
     jmp     .arg_next
 
 .chk_chat:
@@ -317,10 +361,24 @@ _start:
     test    rax, rax
     js      .err_model
 
+    cmp     qword [rel opt_prefill_batch], 1
+    jbe     .skip_prepare_prefill
+    call    transformer_prepare_prefill
+.skip_prepare_prefill:
+
     ; Start thread pool
     mov     rdi, [rel opt_threads]
     call    tp_init
     mov     [rel opt_threads], rax
+
+    mov     rdi, [rel opt_dump_x]
+    test    rdi, rdi
+    jz      .no_dump_x
+    call    sys_openat_wr
+    test    rax, rax
+    js      .no_dump_x
+    mov     [rel g_dbg_fd], eax
+.no_dump_x:
 
     lea     rbp, [rel g_ctx]
     cmp     dword [rel opt_chat], 0
@@ -628,6 +686,19 @@ run_tokens:
     mov     [rel tm_prefill_start], rax
 
     mov     r13, [rel g_chat_pos]       ; pos = g_chat_pos
+    mov     rax, [rel opt_prefill_batch]
+    cmp     rax, 1
+    jbe     .prefill_token_lp
+    mov     rdi, [rbp + CTX_BUF_PROMPT]
+    mov     rsi, r12
+    mov     rdx, r13
+    mov     rcx, rax
+    call    transformer_prefill_batch
+    test    rax, rax
+    jnz     .prefill_token_lp
+    add     r13, r12
+    jmp     .prefill_done
+.prefill_token_lp:
     xor     ebx, ebx                    ; i = 0
     mov     r14, [rbp + CTX_BUF_PROMPT]
 .prefill_lp:
@@ -995,6 +1066,8 @@ flg_p:          db "-p", 0
 flg_n:          db "-n", 0
 flg_t:          db "-t", 0
 flg_c:          db "-c", 0
+flg_b:          db "-b", 0
+flg_pb:         db "--prefill-batch", 0
 flg_think:      db "--think", 0
 flg_raw:        db "--raw", 0
 flg_tokens:     db "--tokens", 0
@@ -1003,6 +1076,7 @@ flg_topp:       db "--topp", 0
 flg_seed:       db "--seed", 0
 flg_dump:       db "--dump-logits", 0
 flg_ptoks:      db "--print-tokens", 0
+flg_dumpx:      db "--dump-x", 0
 flg_chat:       db "--chat", 0
 flg_h:          db "-h", 0
 flg_help:       db "--help", 0
@@ -1055,6 +1129,7 @@ msg_usage:
     db "  -n <max_tokens>      Max generated tokens (default: 128)", 10
     db "  -t <threads>         Thread count (default: auto)", 10
     db "  -c <ctx_len>         Max context / KV cache length (default: 2048)", 10
+    db "  -b <n>               Prefill batch size (default 52; 0/1=token by token)", 10
     db "  --chat               Interactive multi-turn chat (preserves KV-cache)", 10
     db "  --think              Enable Qwen3 <think> reasoning mode", 10
     db "  --raw                Do not wrap prompt in Qwen3 chat template", 10
@@ -1063,6 +1138,7 @@ msg_usage:
     db "  --topp <float>       Top-p threshold when temp > 0 (default: 0.95)", 10
     db "  --seed <uint>        PRNG seed for sampling (default: 42)", 10
     db "  --dump-logits <path> Dump float32 prefill logits to file", 10
+    db "  --dump-x <path>      Dump per-layer hidden states for debugging", 10
     db "  --print-tokens       Print prompt & generated token IDs to stderr", 10, 0
 
 section .bss
@@ -1072,8 +1148,10 @@ opt_prompt:       resq 1
 opt_max_tok:      resq 1
 opt_threads:      resq 1
 opt_ctx_len:      resq 1
+opt_prefill_batch: resq 1
 opt_tokens_csv:   resq 1
 opt_dump_logits:  resq 1
+opt_dump_x:       resq 1
 opt_rng:          resq 1
 g_chat_pos:       resq 1
 opt_temp:         resd 1

@@ -1,0 +1,147 @@
+{
+  "params": {
+    "n_prompt": 512,
+    "decode_tokens": 64,
+    "batch": 52,
+    "threads": [
+      6
+    ],
+    "reps": 9,
+    "warmup": 1,
+    "cpu_list": "0-11",
+    "model": "/home/vivanno/Documents/ChatGPT/llama.asm/models/qwen3-0.6b-q8_0.asmbin",
+    "gguf": "/home/vivanno/Documents/ChatGPT/llama.asm/models/llama.cpp/Qwen3-0.6B-Q8_0.gguf",
+    "asm": "build-pa/asm-llm",
+    "baseline_asm": "build/asm-llm",
+    "engines": [
+      "asm",
+      "baseline",
+      "llama"
+    ]
+  },
+  "summary": {
+    "6": {
+      "asm": {
+        "prefill_median": 394.72,
+        "decode_median": 39.69
+      },
+      "baseline": {
+        "prefill_median": 382.75,
+        "decode_median": 39.66
+      },
+      "llama": {
+        "prefill_median": 344.82,
+        "decode_median": 42.33
+      }
+    }
+  },
+  "results": {
+    "6": {
+      "asm": {
+        "prefill": [
+          398.85,
+          397.24,
+          386.59,
+          394.72,
+          395.13,
+          392.93,
+          395.21,
+          384.61,
+          394.72
+        ],
+        "decode": [
+          39.69,
+          39.66,
+          39.64,
+          39.71,
+          39.66,
+          39.7,
+          39.79,
+          39.67,
+          39.75
+        ],
+        "decode_tokens": [
+          64,
+          64,
+          64,
+          64,
+          64,
+          64,
+          64,
+          64,
+          64
+        ]
+      },
+      "baseline": {
+        "prefill": [
+          384.14,
+          377.16,
+          375.88,
+          385.76,
+          382.05,
+          382.75,
+          384.16,
+          382.3,
+          382.76
+        ],
+        "decode": [
+          39.8,
+          39.66,
+          39.02,
+          39.77,
+          39.76,
+          39.65,
+          39.64,
+          39.31,
+          39.75
+        ],
+        "decode_tokens": [
+          64,
+          64,
+          64,
+          64,
+          64,
+          64,
+          64,
+          64,
+          64
+        ]
+      },
+      "llama": {
+        "prefill": [
+          348.85,
+          339.03,
+          345.55,
+          342.99,
+          346.35,
+          342.54,
+          342.75,
+          345.43,
+          344.82
+        ],
+        "decode": [
+          42.42,
+          42.04,
+          42.21,
+          42.33,
+          42.43,
+          42.23,
+          42.16,
+          42.48,
+          42.51
+        ],
+        "decode_tokens": [
+          64,
+          64,
+          64,
+          64,
+          64,
+          64,
+          64,
+          64,
+          64
+        ]
+      }
+    }
+  }
+}

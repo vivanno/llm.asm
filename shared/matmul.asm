@@ -52,8 +52,14 @@ default rel
 section .text
 
 global matmul_set_fp16
+global g_fp16_scales
 %if FAST_Q8
 global quantize_x_q8_0
+global quantize_x_q8_0_to
+global q8_xq
+global q8_xs
+global q8_xu8
+global quantize_x_q7_u8
 %endif
 global dequant_row_q8_0
 global matmul_q8_0_range
@@ -141,10 +147,16 @@ dequant_row_q8_0:
 ;   q8_xs[0..K/32] : float32 scale = max_abs / 127.0f
 ; ----------------------------------------------------------------------------
 quantize_x_q8_0:
+    lea     rdx, [rel q8_xq]
+    lea     rcx, [rel q8_xs]
+
+; void quantize_x_q8_0_to(const float *x, uint64 K, int8_t *xq, float *xs)
+; Same result as quantize_x_q8_0, but writes to caller-provided buffers.
+quantize_x_q8_0_to:
+    mov     r9, rdx                    ; xq destination
+    mov     r10, rcx                   ; xs destination
     mov     rcx, rsi
     shr     rcx, 5                      ; nb = K / 32
-    lea     r9, [rel q8_xq]
-    lea     r10, [rel q8_xs]
 
 %if AVX1
     vbroadcastss ymm12, [rel q8_abs_mask]
@@ -240,6 +252,94 @@ quantize_x_q8_0:
     jmp     .qlp
 .qdone:
     ret
+
+
+%if FAST_Q8 && !AVX1
+; ----------------------------------------------------------------------------
+; void quantize_x_q7_u8(const float *x, uint64 K)
+; Writes signed 7-bit values to q8_xq, their +64 unsigned form to q8_xu8,
+; and FP32 scales max_abs/63 to q8_xs.
+; ----------------------------------------------------------------------------
+quantize_x_q7_u8:
+    mov     rcx, rsi
+    shr     rcx, 5
+    lea     r9, [rel q8_xq]
+    lea     r10, [rel q8_xs]
+    lea     r11, [rel q8_xu8]
+
+    vpbroadcastd ymm12, [rel q8_abs_mask]
+    vmovss  xmm13, [rel q8_inv_63]
+    vmovss  xmm14, [rel q8_f63]
+    vxorps  xmm15, xmm15, xmm15
+    vmovdqa ymm10, [rel q8_pack_perm]
+    vpbroadcastb ymm11, [rel q8_min_i7]
+    vpbroadcastb ymm9, [rel q8_i8_64]
+    vpbroadcastb ymm8, [rel q8_i8_63]
+
+    xor     eax, eax
+    xor     r8d, r8d
+    xor     edx, edx
+.q7lp:
+    cmp     rax, rcx
+    jae     .q7done
+
+    vmovups ymm0, [rdi + r8]
+    vmovups ymm1, [rdi + r8 + 32]
+    vmovups ymm2, [rdi + r8 + 64]
+    vmovups ymm3, [rdi + r8 + 96]
+
+    vandps  ymm4, ymm0, ymm12
+    vandps  ymm5, ymm1, ymm12
+    vandps  ymm6, ymm2, ymm12
+    vandps  ymm7, ymm3, ymm12
+    vmaxps  ymm4, ymm4, ymm5
+    vmaxps  ymm6, ymm6, ymm7
+    vmaxps  ymm4, ymm4, ymm6
+
+    vextractf128 xmm5, ymm4, 1
+    vmaxps  xmm4, xmm4, xmm5
+    vshufps xmm5, xmm4, xmm4, 0x0E
+    vmaxps  xmm4, xmm4, xmm5
+    vshufps xmm5, xmm4, xmm4, 0x01
+    vmaxss  xmm4, xmm4, xmm5
+
+    vmulss  xmm5, xmm4, xmm13
+    vmovss  [r10 + rax*4], xmm5
+
+    vxorps  xmm6, xmm6, xmm6
+    vucomiss xmm4, xmm15
+    jbe     .q7inv_ok
+    vdivss  xmm6, xmm14, xmm4
+.q7inv_ok:
+    vbroadcastss ymm6, xmm6
+
+    vmulps  ymm0, ymm0, ymm6
+    vmulps  ymm1, ymm1, ymm6
+    vmulps  ymm2, ymm2, ymm6
+    vmulps  ymm3, ymm3, ymm6
+
+    vcvtps2dq ymm0, ymm0
+    vcvtps2dq ymm1, ymm1
+    vcvtps2dq ymm2, ymm2
+    vcvtps2dq ymm3, ymm3
+
+    vpackssdw ymm0, ymm0, ymm1
+    vpackssdw ymm2, ymm2, ymm3
+    vpacksswb ymm0, ymm0, ymm2
+    vpermd  ymm0, ymm10, ymm0
+    vpmaxsb ymm0, ymm0, ymm11
+    vpminsb ymm0, ymm0, ymm8
+    vmovdqa [r9 + rdx], ymm0
+    vpaddb  ymm1, ymm0, ymm9
+    vmovdqa [r11 + rdx], ymm1
+
+    add     r8, 128
+    add     rdx, 32
+    inc     rax
+    jmp     .q7lp
+.q7done:
+    ret
+%endif
 
 ;   AVX1 variant: one Q8_0 block (32 B) as two 16-byte halves.
 ;   %1 = byte offset of the block, %2 = vpermilps imm selecting its scale
@@ -896,8 +996,13 @@ q8_pack_perm: dd 0, 4, 1, 5, 2, 6, 3, 7
 q8_abs_mask:  dd 0x7FFFFFFF
 q8_f127:      dd 127.0
 q8_inv_127:   dd 0.007874015748031496       ; 1.0f / 127.0f
+q8_f63:       dd 63.0
+q8_inv_63:    dd 0.015873015873015872       ; 1.0f / 63.0f
 q8_one16:     dw 1
 q8_min_i8:    db -127
+q8_min_i7:    db -63
+q8_i8_63:     db 63
+q8_i8_64:     db 64
 %if AVX1
 align 16
 q8_one16x8:   times 8 dw 1
@@ -920,4 +1025,6 @@ alignb 64
 q8_xq:        resb Q8_MAX_K
 alignb 64
 q8_xs:        resb (Q8_MAX_K / 32) * 4
+alignb 64
+q8_xu8:       resb Q8_MAX_K
 %endif

@@ -142,6 +142,7 @@ Reported in #66 on a Xeon Gold 5418Y (single-DIMM, memory-bandwidth bound): huge
 | `-n <int>` | `128` | Maximum generated tokens |
 | `-t <int>` | `auto` | Worker thread count (`clone()` + `futex()` pool). Defaults to `min(32, max(1, avail_cpus - 1))` (leaving 1 headroom core on multi-core hosts), where `avail_cpus` is the `sched_getaffinity` count capped by the cgroup CPU quota (`cpu.max` or `cpu.cfs_quota_us`, e.g. `docker --cpus`), with adaptive spin-then-futex/`sched_yield` contention backoff (#9, #10, #38) |
 | `-c <int>` | `2048` | KV-cache context length |
+| `-b <int>` | `52` | Prefill batch size. `0`/`1` forces the exact token-by-token path. The batched path keeps weights hot across tokens and uses a 4x2 Q8_0 GEMM plus paired GQA attention. AVX1-only builds automatically keep the token-by-token path. |
 | `--chat` | off | Interactive multi-turn chat via raw Linux `read(0)`/`write(1)` syscalls; preserves KV-cache across turns, supports `/clear` (`/new`, `/reset`), `/think`, `/nothink`, `/quit` (`/exit`, Ctrl-D), and prints `ctx=X/2048` |
 | `--think` | off | Enable Qwen3 `<think>...</think>` reasoning mode |
 | `--raw` | off | Skip Qwen3 chat template, encode prompt bytes directly |
@@ -224,7 +225,35 @@ Head-to-head decode comparison on **AMD EPYC 7642** (47C online, 256 MiB L3, DDR
 | 32 | 96.63 tok/s | 103.82 ± 0.64 tok/s | **122.51 tok/s** | **1.27x** | **1.18x (+18.0%)** | Exact (64/64) |
 | **40** | **98.50 tok/s** | **105.08 ± 0.08 tok/s** | **125.86 tok/s** *(peak 126.81)* | **1.28x** | **1.20x (+19.8%)** | **Exact (64/64)** |
 
-*(Prefill note: `llama-bench` `pp34` uses batched GEMM (`56..1113 tok/s`), while `asm-llm` runs token-by-token GEMV (`26.7..160.8 tok/s` prefill at `1..40T`).)*
+### Batched prefill
+
+`-b` enables a batched prefill path:
+
+- embeddings for the whole block;
+- one QKV GEMM, one O GEMM, and one gate/up/down GEMM per block and layer;
+- a `4 rows x 2 tokens` Q8_0 kernel (`shared/matmul_batch.asm`) modeled after the `tinyBLAS_Q0_AVX::gemm4xN<2>` path in `llama.cpp`;
+- GQA attention processing two Q heads per KV head, with batched `(token, KV-pair)` jobs across the thread pool.
+
+Measured on `i7-8700B` (6 physical cores / 12 logical CPUs, 512 prompt tokens, Q8_0, `pp512`, interleaved ASM/llama.cpp, 9 runs with warmup):
+
+| Threads | ASM prefill | `llama.cpp` prefill | ASM lead | ASM decode | `llama.cpp` decode |
+|---:|---:|---:|---:|---:|---:|
+| **6** | **394.72 tok/s** | 344.82 tok/s | **+14.5%** | 39.69 tok/s | 42.33 tok/s |
+| **12** | **416.61 tok/s** | 376.04 tok/s | **+10.8%** | 38.20 tok/s | 48.25 tok/s |
+
+The prefill path now also parallelizes the batch quantizer, RMSNorm, SiLU/residual elementwise passes, and per-token attention preparation (Q/K RMSNorm + RoPE + KV-cache store). Quantization writes directly into the batch buffers, avoiding the former scratch copy; token ranges and 4-row matmul slices are aligned for the `4 rows x 2 tokens` kernel. `-b 1` remains the token-by-token numerical reference; the batched path has the same greedy-token output but is not bit-identical because accumulation order changes. AVX1-only builds fall back to `-b 1` behavior automatically.
+
+The result remains sensitive to the `powersave` governor and thermal state. Interleaved runs and medians are more meaningful than single peak numbers; the 6T/12T rows above are dedicated 9-run medians, not cherry-picked peaks.
+
+A quick regression/progress suite is available:
+
+```bash
+make bench-prefill-quick   # quick prefill-only check at 6T
+make bench-prefill         # prefill-only comparison at 1,2,4,6,12T
+make bench-threads         # full 1..12T matrix, prefill + decode, JSON saved
+```
+
+The suite compares `asm-llm` and `llama-bench`, prints medians and the ASM-vs-llama ratio per thread count, and writes raw samples to JSON. Pass `--baseline-asm <path>` to measure progress against an older ASM binary independently of `llama.cpp`.
 
 ---
 

@@ -22,7 +22,7 @@ default rel
 %define FAST_Q8 1
 %endif
 
-%define SPIN_LIMIT_FAST     200000
+%define SPIN_LIMIT_FAST     12000
 %define SPIN_LIMIT_CONTEND  128
 %define WAIT_SPIN_FAST      8000
 %define WAIT_SPIN_CONTEND   64
@@ -47,8 +47,18 @@ extern sys_close
 extern parse_u64
 extern matmul_q8_0_range
 %if FAST_Q8
+extern matmul_q8_0_range_xq
+extern matmul_q8_0_range_xq2
+extern matmul_q8_0_range_4x2
+extern matmul_q8_0_range_4x2_u7
+extern g_fp16_scales
+extern g_corr4_ptr
+extern g_u8_arr
 extern quantize_x_q8_0
 extern gqa_attn_range
+extern gqa_attn_pair_range
+extern gqa_attn_pair_desc
+extern pb_quantize_batch_range
 %endif
 
 section .text
@@ -56,8 +66,17 @@ section .text
 global tp_init
 global tp_shutdown
 global tp_matmul_q8_0
+global tp_matmul_q8_0_batch
+%if FAST_Q8 && !AVX1
+global tp_quantize_batch
+global tp_run_tokens
+%endif
 %if FAST_Q8
 global tp_gqa_attn
+%if !AVX1
+global tp_gqa_attn_pairs
+global tp_gqa_attn_batch
+%endif
 %endif
 
 ; ----------------------------------------------------------------------------
@@ -161,13 +180,6 @@ tp_init:
 .spawn_fail:
     mov     [rel tp_n_threads], rbx
 .set_spin:
-    mov     rax, [rel tp_n_threads]
-    cmp     rax, r13
-    jb      .spin_fast
-    mov     dword [rel tp_worker_spin], SPIN_LIMIT_CONTEND
-    mov     dword [rel tp_wait_spin], WAIT_SPIN_CONTEND
-    jmp     .done
-.spin_fast:
     mov     dword [rel tp_worker_spin], SPIN_LIMIT_FAST
     mov     dword [rel tp_wait_spin], WAIT_SPIN_FAST
 .done:
@@ -225,6 +237,13 @@ tp_init:
     mov     rcx, [rel tp_M]
     mov     r8, [rel tp_n_threads]
 %if FAST_Q8
+    ; Batch matmul uses the 4x2 kernel, whose scale table is packed per
+    ; 4-row tile.  Partition rows on tile boundaries for that task so every
+    ; thread starts at a multiple of four.  This matters because M may not
+    ; be divisible by the thread count (e.g. 1024 rows / 6 threads).
+    cmp     dword [rel tp_task], 2
+    je      .batch_tile_partition
+
     ; Ceiling-balanced partitioning: r0 = (tid*M + N - 1) / N, r1 = ((tid+1)*M + N - 1) / N
     ; Guarantees tid=0 always gets work first and 1-row/1-head balance across 1..64T.
     lea     r9, [r8 - 1]                ; N - 1
@@ -243,6 +262,29 @@ tp_init:
     xor     edx, edx
     div     r8
     mov     r15, rax                    ; r1
+    jmp     .run_slice
+
+.batch_tile_partition:
+    mov     r9, rcx
+    shr     r9, 2                       ; number of complete 4-row tiles
+    lea     r10, [r8 - 1]               ; N - 1
+    mov     rax, r9
+    imul    rax, r12
+    add     rax, r10
+    xor     edx, edx
+    div     r8
+    shl     rax, 2
+    mov     r14, rax                    ; r0, tile aligned
+
+    lea     rax, [r12 + 1]
+    cmp     rax, r8
+    je      .last_slice
+    imul    rax, r9
+    add     rax, r10
+    xor     edx, edx
+    div     r8
+    shl     rax, 2
+    mov     r15, rax                    ; r1, tile aligned
     jmp     .run_slice
 %else
     mov     r9, rcx
@@ -272,23 +314,68 @@ tp_init:
     cmp     r15, r14
     jle     .job_done
 
+%if FAST_Q8 && !AVX1
+    cmp     dword [rel tp_task], 5
+    je      .run_quant
+    cmp     dword [rel tp_task], 4
+    je      .run_batch_attn
+    cmp     dword [rel tp_task], 3
+    je      .run_attn_pairs
+%endif
+    cmp     dword [rel tp_task], 2
+    je      .run_batch
+%if FAST_Q8
+    cmp     dword [rel tp_task], 1
+    je      .run_attn
+%endif
     mov     rdi, [rel tp_W]
     mov     rsi, [rel tp_x]
     mov     rdx, [rel tp_out]
     mov     rcx, [rel tp_K]
-%if FAST_Q8
-    test    rcx, rcx
-    jz      .run_attn
-%endif
     mov     r8,  r14                    ; r0
     mov     r9,  r15                    ; r1
     call    matmul_q8_0_range
     jmp     .job_done
+.run_batch:
+    mov     rdi, r14
+    mov     rsi, r15
+    call    tp_batch_slice
+    jmp     .job_done
+%if FAST_Q8 && !AVX1
+.run_quant:
+    mov     rdi, r14
+    mov     rsi, r15
+    call    tp_quant_slice
+    jmp     .job_done
+%endif
 %if FAST_Q8
 .run_attn:
+    mov     rdi, [rel tp_W]
+    mov     rsi, [rel tp_x]
+    mov     rdx, [rel tp_out]
     mov     rcx, r14                    ; h0
     mov     r8,  r15                    ; h1
     call    gqa_attn_range
+    jmp     .job_done
+%endif
+%if FAST_Q8 && !AVX1
+.run_batch_attn:
+    mov     rdi, r14
+    mov     rsi, r15
+    lea     rdx, [rel tp_attn_scratch]
+    mov     rax, r12
+    shl     rax, 15                     ; TP_ATTN_SCRATCH_BYTES (32768)
+    add     rdx, rax
+    call    tp_attn_batch_slice
+    jmp     .job_done
+.run_attn_pairs:
+    mov     rdi, [rel tp_W]             ; layer_kv_base
+    mov     rsi, [rel tp_x]             ; pos
+    mov     rdx, [rel tp_out]           ; packed scale
+    mov     rcx, r14                    ; pair0
+    mov     r8,  r15                    ; pair1
+    call    gqa_attn_pair_range
+    jmp     .job_done
 %endif
 
 .job_done:
@@ -359,6 +446,7 @@ tp_matmul_q8_0:
     mov     [rel tp_out], rdx
     mov     [rel tp_M], rcx
     mov     [rel tp_K], r8
+    mov     dword [rel tp_task], 0
 
     ; Release barrier: atomically increment generation and capture new gen in r12d
     mov     r12d, 1
@@ -390,6 +478,12 @@ tp_matmul_q8_0:
 %endif
     test    rax, rax
     jz      .wait_workers
+%if FAST_Q8 && !AVX1
+    cmp     dword [rel tp_task], 4
+    je      .main_batch_attn
+    cmp     dword [rel tp_task], 3
+    je      .main_attn_pairs
+%endif
 
     mov     rdi, [rel tp_W]
     mov     rsi, [rel tp_x]
@@ -408,6 +502,23 @@ tp_matmul_q8_0:
     xor     ecx, ecx                    ; h0 = 0
     mov     r8,  rax                    ; h1
     call    gqa_attn_range
+    jmp     .wait_workers
+%endif
+%if FAST_Q8 && !AVX1
+.main_attn_pairs:
+    mov     rdi, [rel tp_W]             ; layer_kv_base
+    mov     rsi, [rel tp_x]             ; pos
+    mov     rdx, [rel tp_out]           ; packed scale
+    xor     ecx, ecx                    ; pair0 = 0
+    mov     r8,  rax                    ; pair1
+    call    gqa_attn_pair_range
+    jmp     .wait_workers
+.main_batch_attn:
+    xor     edi, edi
+    mov     rsi, rax
+    lea     rdx, [rel tp_attn_scratch]
+    call    tp_attn_batch_slice
+    jmp     .wait_workers
 %endif
 
 .wait_workers:
@@ -479,6 +590,7 @@ tp_gqa_attn:
     mov     [rel tp_out], rdx
     mov     [rel tp_M], rcx
     mov     qword [rel tp_K], 0         ; K == 0 -> gqa_attn_range job
+    mov     dword [rel tp_task], 1
 
     mov     r12d, 1
     lock xadd dword [rel tp_gen], r12d
@@ -500,6 +612,510 @@ tp_gqa_attn:
     mov     r8, rcx                     ; h1 = n_heads
     xor     ecx, ecx                    ; h0 = 0
     jmp     gqa_attn_range
+%endif
+
+; ----------------------------------------------------------------------------
+; void tp_gqa_attn_pairs(uint64 layer_kv_base, uint64 pos,
+;                        uint64 scale_gqa_packed, uint64 n_pairs)
+; Splits KV-head pairs across the pool for the prefill pair kernel.
+; ----------------------------------------------------------------------------
+%if FAST_Q8 && !AVX1
+
+tp_gqa_attn_pairs:
+    mov     rax, [rel tp_n_threads]
+    cmp     rax, 1
+    jle     .pairs_single
+
+    push    rbx
+    push    r12
+    sub     rsp, 8
+    mov     rbx, rax
+
+    mov     [rel tp_W], rdi
+    mov     [rel tp_x], rsi
+    mov     [rel tp_out], rdx
+    mov     [rel tp_M], rcx
+    mov     dword [rel tp_task], 3
+
+    mov     r12d, 1
+    lock xadd dword [rel tp_gen], r12d
+    inc     r12d
+
+    cmp     dword [rel tp_waiters], 0
+    je      tp_matmul_q8_0.run_main_slice
+    lea     rdi, [rel tp_gen]
+    mov     esi, FUTEX_WAKE_PRIVATE
+    mov     edx, FUTEX_WAKE_ALL
+    xor     r10d, r10d
+    xor     r8d, r8d
+    xor     r9d, r9d
+    mov     eax, SYS_futex
+    syscall
+    jmp     tp_matmul_q8_0.run_main_slice
+
+.pairs_single:
+    mov     r8, rcx
+    xor     ecx, ecx
+    jmp     gqa_attn_pair_range
+
+%endif
+
+%if FAST_Q8 && !AVX1
+; ----------------------------------------------------------------------------
+; void tp_gqa_attn_batch(const void **q_ptrs, const void **out_ptrs,
+;                        const uint64 *pos_arr, uint64 n_tokens,
+;                        uint64 layer_kv_base, uint64 packed, uint64 n_pairs)
+; Batch attention: work items are (token, KV-head pair).
+; ----------------------------------------------------------------------------
+tp_gqa_attn_batch:
+    mov     [rel tp_ntok], rcx
+    mov     rax, rcx
+    imul    rax, r10
+    mov     [rel tp_M], rax
+    mov     [rel tp_W], rdi
+    mov     [rel tp_x], rsi
+    mov     [rel tp_out], rdx
+    mov     [rel tp_K], r8
+    mov     [rel tp_B], r9
+    mov     [rel tp_pairs], r10
+    mov     dword [rel tp_task], 4
+
+    mov     rax, [rel tp_n_threads]
+    cmp     rax, 1
+    jle     .batch_single
+
+    push    rbx
+    push    r12
+    sub     rsp, 8
+    mov     rbx, rax
+
+    mov     r12d, 1
+    lock xadd dword [rel tp_gen], r12d
+    inc     r12d
+
+    cmp     dword [rel tp_waiters], 0
+    je      tp_matmul_q8_0.run_main_slice
+    lea     rdi, [rel tp_gen]
+    mov     esi, FUTEX_WAKE_PRIVATE
+    mov     edx, FUTEX_WAKE_ALL
+    xor     r10d, r10d
+    xor     r8d, r8d
+    xor     r9d, r9d
+    mov     eax, SYS_futex
+    syscall
+    jmp     tp_matmul_q8_0.run_main_slice
+
+.batch_single:
+    xor     edi, edi
+    mov     rsi, [rel tp_M]
+    lea     rdx, [rel tp_attn_scratch]
+    jmp     tp_attn_batch_slice
+
+; ----------------------------------------------------------------------------
+; void tp_attn_batch_slice(uint64 item0, uint64 item1, void *scratch)
+; Each item is one (token, pair) attention job.
+; ----------------------------------------------------------------------------
+tp_attn_batch_slice:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, 72
+    mov     r12, rdi
+    mov     r13, rsi
+    mov     r14, rdx                    ; this worker's scratch
+    mov     rbx, r12
+.item_lp:
+    cmp     rbx, r13
+    jae     .item_done
+    mov     rax, rbx
+    mov     rcx, rax
+    and     ecx, 7                      ; pair = item % 8
+    shr     rax, 3                      ; token = item / 8
+    mov     r15, rax
+
+    mov     rdx, [rel tp_W]
+    mov     rax, [rdx + r15*8]
+    mov     [rsp + 0], rax              ; q_base
+    mov     rdx, [rel tp_x]
+    mov     rax, [rdx + r15*8]
+    mov     [rsp + 8], rax              ; out_base
+    mov     rdx, [rel tp_K]
+    mov     [rsp + 16], rdx             ; layer_kv_base
+    mov     rdx, [rel tp_out]
+    mov     rax, [rdx + r15*8]
+    mov     [rsp + 24], rax             ; pos
+    mov     rax, [rel tp_B]
+    mov     [rsp + 32], rax             ; packed
+    mov     [rsp + 40], rcx             ; pair0
+    inc     rcx
+    mov     [rsp + 48], rcx             ; pair1
+    mov     [rsp + 56], r14             ; scratch
+
+    mov     rdi, rsp
+    call    gqa_attn_pair_desc
+    inc     rbx
+    jmp     .item_lp
+.item_done:
+    add     rsp, 72
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+%endif
+
+; ----------------------------------------------------------------------------
+; void tp_batch_slice(uint64 r0, uint64 r1)
+; Runs all tokens for one row slice using caller-provided Q8 buffers.
+; ----------------------------------------------------------------------------
+tp_batch_slice:
+%if FAST_Q8 && !AVX1
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, 64
+    mov     r12, rdi                    ; r0
+    mov     r13, rsi                    ; r1
+
+    ; 4x2 tile path: v2 scales only, K multiple of 32, at least one token pair.
+    cmp     dword [rel g_fp16_scales], 0
+    je      .single
+    mov     rax, [rel tp_K]
+    test    al, 31
+    jnz     .single
+    cmp     rax, 4096                   ; 4x2 scratch is sized for K <= 4096
+    ja      .single
+    cmp     qword [rel tp_B], 2
+    jb      .single
+
+    mov     r14, r13
+    sub     r14, r12
+    and     r14, -4                     ; full four-row tiles
+    lea     r15, [r12 + r14]            ; first row not handled by 4x2
+    test    r14, r14
+    jz      .fallback
+
+    jmp     .signed4x2
+    mov     rax, [rel g_corr4_ptr]
+    test    rax, rax
+    jz      .signed4x2
+    mov     rax, [rel g_u8_arr]
+    test    rax, rax
+    jz      .signed4x2
+
+    mov     rdi, [rel tp_W]
+    mov     rsi, rax
+    mov     rdx, [rel tp_xs_arr]
+    mov     rcx, [rel tp_out_arr]
+    mov     r8,  [rel tp_K]
+    mov     r9,  [rel tp_B]
+    mov     r10, r12
+    mov     r11, r15
+    call    matmul_q8_0_range_4x2_u7
+    jmp     .fallback
+
+.signed4x2:
+    mov     rdi, [rel tp_W]
+    mov     rsi, [rel tp_xq_arr]
+    mov     rdx, [rel tp_xs_arr]
+    mov     rcx, [rel tp_out_arr]
+    mov     r8,  [rel tp_K]
+    mov     r9,  [rel tp_B]             ; kernel uses floor(B/2) pairs
+    mov     r10, r12
+    mov     r11, r15
+    call    matmul_q8_0_range_4x2
+
+.fallback:
+    ; Rows not covered by full 4-row tiles, for every token.
+    cmp     r15, r13
+    jae     .odd_token
+    xor     ebx, ebx
+.rem_lp:
+    cmp     rbx, [rel tp_B]
+    jae     .odd_token
+    mov     rdi, [rel tp_W]
+    mov     rsi, [rel tp_xq_arr]
+    mov     rax, rbx
+    shl     rax, 3
+    mov     rsi, [rsi + rax]
+    mov     rdx, [rel tp_xs_arr]
+    mov     rdx, [rdx + rax]
+    mov     rcx, [rel tp_out_arr]
+    mov     rcx, [rcx + rax]
+    mov     r8,  [rel tp_K]
+    mov     r9,  r15
+    mov     r10, r13
+    call    matmul_q8_0_range_xq
+    inc     rbx
+    jmp     .rem_lp
+
+.odd_token:
+    test    qword [rel tp_B], 1
+    jz      .done
+    mov     rbx, [rel tp_B]
+    dec     rbx
+    mov     rax, rbx
+    shl     rax, 3
+    mov     rdi, [rel tp_W]
+    mov     rsi, [rel tp_xq_arr]
+    mov     rsi, [rsi + rax]
+    mov     rdx, [rel tp_xs_arr]
+    mov     rdx, [rdx + rax]
+    mov     rcx, [rel tp_out_arr]
+    mov     rcx, [rcx + rax]
+    mov     r8,  [rel tp_K]
+    mov     r9,  r12
+    mov     r10, r13
+    call    matmul_q8_0_range_xq
+    jmp     .done
+
+.single:
+    xor     ebx, ebx
+.lp:
+    cmp     rbx, [rel tp_B]
+    jae     .done
+    mov     rdi, [rel tp_W]
+    mov     rsi, [rel tp_xq_arr]
+    mov     rax, rbx
+    shl     rax, 3
+    mov     rsi, [rsi + rax]
+    mov     rdx, [rel tp_xs_arr]
+    mov     rdx, [rdx + rax]
+    mov     rcx, [rel tp_out_arr]
+    mov     rcx, [rcx + rax]
+    mov     r8,  [rel tp_K]
+    mov     r9,  r12
+    mov     r10, r13
+    call    matmul_q8_0_range_xq
+    inc     rbx
+    jmp     .lp
+.done:
+    add     rsp, 64
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+
+%else
+    ret
+%endif
+
+; ----------------------------------------------------------------------------
+; void tp_matmul_q8_0_batch(const void *W, const int8_t **xq,
+;                           const float **xs, float **out,
+;                           uint64 M, uint64 K, uint64 B)
+; rdi=W, rsi=xq, rdx=xs, rcx=out, r8=M, r9=K, r10=B
+; ----------------------------------------------------------------------------
+tp_matmul_q8_0_batch:
+    mov     [rel tp_W], rdi
+    mov     [rel tp_xq_arr], rsi
+    mov     [rel tp_xs_arr], rdx
+    mov     [rel tp_out_arr], rcx
+    mov     [rel tp_M], r8
+    mov     [rel tp_K], r9
+    mov     [rel tp_B], r10
+    mov     dword [rel tp_task], 2
+
+    mov     rax, [rel tp_n_threads]
+    cmp     rax, 1
+    jle     .single
+
+    push    rbx
+    push    r12
+    sub     rsp, 8
+    mov     rbx, rax
+
+    mov     r12d, 1
+    lock xadd dword [rel tp_gen], r12d
+    inc     r12d
+
+    cmp     dword [rel tp_waiters], 0
+    je      .run_main
+    lea     rdi, [rel tp_gen]
+    mov     esi, FUTEX_WAKE_PRIVATE
+    mov     edx, FUTEX_WAKE_ALL
+    xor     r10d, r10d
+    xor     r8d, r8d
+    xor     r9d, r9d
+    mov     eax, SYS_futex
+    syscall
+
+.run_main:
+    ; Same 4-row-aligned partition as the workers for the 4x2 batch kernel.
+    mov     rax, [rel tp_M]
+    mov     rcx, rax
+    shr     rcx, 2                      ; complete 4-row tiles
+    lea     rax, [rcx + rbx - 1]
+    xor     edx, edx
+    div     rbx
+    shl     rax, 2
+    cmp     rax, [rel tp_M]
+    jbe     .main_batch_bound_ok
+    jmp     .wait
+.main_batch_bound_ok:
+    test    rax, rax
+    jz      .wait
+    xor     edi, edi
+    mov     rsi, rax
+    call    tp_batch_slice
+.wait:
+    lea     rdi, [rel tp_done_arr]
+    mov     r8, 1
+    mov     r9d, [rel tp_wait_spin]
+.wait_tid:
+    cmp     r8, rbx
+    jae     .all_done
+    mov     rdx, r8
+    shl     rdx, 6
+.spin_tid:
+    cmp     dword [rdi + rdx], r12d
+    je      .next_tid
+    test    r9d, r9d
+    jz      .yield_tid
+    pause
+    dec     r9d
+    jmp     .spin_tid
+.yield_tid:
+    mov     eax, SYS_sched_yield
+    syscall
+    mov     r9d, WAIT_SPIN_RETRY
+    jmp     .spin_tid
+.next_tid:
+    inc     r8
+    jmp     .wait_tid
+.all_done:
+    lfence
+    add     rsp, 8
+    pop     r12
+    pop     rbx
+    ret
+.single:
+    xor     edi, edi
+    mov     rsi, [rel tp_M]
+    jmp     tp_batch_slice
+
+
+; ----------------------------------------------------------------------------
+; void tp_quantize_batch(const float *X, uint64 B, uint64 K, uint64 stride)
+; rdi=X, rsi=B, rdx=K, rcx=stride
+; Parallel token-wise Q8_0 quantizer writing directly into pb_xq/pb_xs.
+; ----------------------------------------------------------------------------
+%if FAST_Q8 && !AVX1
+tp_quantize_batch:
+    mov     [rel tp_W], rdi
+    mov     [rel tp_M], rsi
+    mov     [rel tp_K], rdx
+    mov     [rel tp_B], rcx
+    lea     rax, [rel tp_quant_job]
+    mov     [rel tp_job_fn], rax
+    jmp     tp_dispatch_tokens
+
+; ----------------------------------------------------------------------------
+; void tp_run_tokens(void (*fn)(uint64 b0, uint64 b1), uint64 B)
+; Generic balanced token-range job.  The callback reads its own argument
+; block; only b0/b1 are passed in rdi/rsi.
+; ----------------------------------------------------------------------------
+tp_run_tokens:
+    mov     [rel tp_job_fn], rdi
+    mov     [rel tp_M], rsi
+
+tp_dispatch_tokens:
+    mov     dword [rel tp_task], 5
+
+    mov     rax, [rel tp_n_threads]
+    cmp     rax, 1
+    jle     .single
+
+    push    rbx
+    push    r12
+    sub     rsp, 8
+    mov     rbx, rax
+
+    mov     r12d, 1
+    lock xadd dword [rel tp_gen], r12d
+    inc     r12d
+
+    cmp     dword [rel tp_waiters], 0
+    je      .run_main
+    lea     rdi, [rel tp_gen]
+    mov     esi, FUTEX_WAKE_PRIVATE
+    mov     edx, FUTEX_WAKE_ALL
+    xor     r10d, r10d
+    xor     r8d, r8d
+    xor     r9d, r9d
+    mov     eax, SYS_futex
+    syscall
+
+.run_main:
+    mov     rax, [rel tp_M]
+    lea     rax, [rax + rbx - 1]
+    xor     edx, edx
+    div     rbx
+    test    rax, rax
+    jz      .wait
+    xor     edi, edi
+    mov     rsi, rax
+    call    tp_quant_slice
+.wait:
+    lea     rdi, [rel tp_done_arr]
+    mov     r8, 1
+    mov     r9d, [rel tp_wait_spin]
+.wait_tid:
+    cmp     r8, rbx
+    jae     .all_done
+    mov     rdx, r8
+    shl     rdx, 6
+.spin_tid:
+    cmp     dword [rdi + rdx], r12d
+    je      .next_tid
+    test    r9d, r9d
+    jz      .yield_tid
+    pause
+    dec     r9d
+    jmp     .spin_tid
+.yield_tid:
+    mov     eax, SYS_sched_yield
+    syscall
+    mov     r9d, WAIT_SPIN_RETRY
+    jmp     .spin_tid
+.next_tid:
+    inc     r8
+    jmp     .wait_tid
+.all_done:
+    lfence
+    add     rsp, 8
+    pop     r12
+    pop     rbx
+    ret
+.single:
+    xor     edi, edi
+    mov     rsi, [rel tp_M]
+    jmp     tp_quant_slice
+
+; rdi = b0, rsi = b1.  Loads the quantization args and tail-calls its range job.
+tp_quant_job:
+    mov     r8, rdi
+    mov     r9, rsi
+    mov     rdi, [rel tp_W]
+    mov     rsi, [rel tp_M]
+    mov     rdx, [rel tp_K]
+    mov     rcx, [rel tp_B]
+    jmp     pb_quantize_batch_range
+
+; rdi = b0, rsi = b1.  Tail-calls the currently registered token-range job.
+tp_quant_slice:
+    jmp     [rel tp_job_fn]
 %endif
 
 ; ----------------------------------------------------------------------------
@@ -918,8 +1534,16 @@ tp_n_threads:   resq 1
 tp_W:         resq 1
 tp_x:         resq 1
 tp_out:       resq 1
+tp_job_fn:    resq 1
 tp_M:         resq 1
 tp_K:         resq 1
+tp_B:         resq 1
+tp_task:      resd 1
+tp_xq_arr:    resq 1
+tp_xs_arr:    resq 1
+tp_out_arr:   resq 1
+tp_pairs:     resq 1
+tp_ntok:      resq 1
 
 alignb 64
 tp_waiters:   resd 1
@@ -928,6 +1552,9 @@ resb 60
 alignb 64
 ; 64-byte isolated completion slot per worker (MAX_THREADS * 64 = 4096 bytes in .bss)
 tp_done_arr:  resb MAX_THREADS * 64
+
+alignb 64
+tp_attn_scratch: resb MAX_THREADS * 32768
 
 tp_cg_path:   resb CG_PATH_BYTES
 tp_cg_proc:   resb CG_PROC_BYTES
