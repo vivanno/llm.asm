@@ -1,11 +1,11 @@
-# Phase 2: Bare-Metal Bootable Qwen3-0.6B OS in 30 KB of Pure Assembly
+# Phase 2: Bare-Metal Bootable Qwen3-0.6B OS in 33 KB of Pure Assembly
 
 A standalone bootable x86-64 operating system that runs **Qwen/Qwen3-0.6B** directly on hardware or KVM with **no Linux, no Windows, no C, no Rust, and no libc**.
 
-- **29,916 bytes** stripped static Multiboot 1 kernel (`FAST_Q8=1`, default: `.text` = 20,653 B, `.rodata` = 4,916 B, `.bss` = 2.1 MiB `NOBITS`, zero dynamic dependencies). The `FAST_Q8=0` build is smaller and remains available for the legacy FP32-activation path.
+- **32,680 bytes** stripped static Multiboot 1 kernel (`FAST_Q8=1`, default: `.text` = 22,941 B, `.rodata` = 5,378 B, `.bss` = 2.2 MiB `NOBITS`, zero dynamic dependencies). The `FAST_Q8=0` build is smaller and remains available for the legacy FP32-activation path.
 - **58–94 ms cold boot** to interactive `asm-llm>` multi-turn chat with persistent KV-cache across turns, all SMP cores online, and the `.asmbin` v2 (`614 MiB` FP16 scales) or v1 (`649 MiB` FP32 scales) model bound zero-copy from physical RAM on 2 MiB huge pages.
 - **100% token-exact and byte-for-byte parity** with [Phase 1](../01-qwen3-inference/) across `1..32` vCPUs.
-- **134.9 tok/s** decode on QEMU KVM (AMD EPYC 7642, 16 vCPUs; **23.7 tok/s** at 1 vCPU, **118.1 tok/s** at 8 vCPUs, **136.6 tok/s** peak) and **55.4 tok/s** live on a **0 GB disk Proxmox VE VM** (Intel Xeon E5-2670 v3, 12 cores). On the local i7-8700B, use **6 vCPUs** and the built-in `/bench`: **68.1 tok/s prefill / 49.7 tok/s decode**. `12` vCPUs is pathological on this 6c/12t host (SMT contention), and QEMU `microvm` is slower than the standard `pc` machine.
+- **134.9 tok/s** decode on QEMU KVM (AMD EPYC 7642, 16 vCPUs; **23.7 tok/s** at 1 vCPU, **118.1 tok/s** at 8 vCPUs, **136.6 tok/s** peak) and **55.4 tok/s** live on a **0 GB disk Proxmox VE VM** (Intel Xeon E5-2670 v3, 12 cores). On the local i7-8700B, use **6 vCPUs** and the built-in `/bench`: **68.2 tok/s prefill / 49.8 tok/s decode**. `12` vCPUs is pathological on this 6c/12t host (SMT contention), and QEMU `microvm` is slower than the standard `pc` machine.
 
 ![Bare-Metal Qwen3-0.6B OS VGA Console](../assets/baremetal-vga.png)
 
@@ -42,7 +42,7 @@ make os-check
 Expected output (`FAST_Q8=1`):
 
 ```text
--rwxr-xr-x 1 user user 29916 build/asm-llm-os.elf
+-rwxr-xr-x 1 user user 32680 build/asm-llm-os.elf
 build/asm-llm-os.elf: ELF 32-bit LSB executable, Intel 80386, version 1 (SYSV), statically linked, stripped
 There is no dynamic section in this file.
 ```
@@ -120,7 +120,7 @@ qemu-system-x86_64 -enable-kvm -cpu host -m 2G -smp 6 \
 
 ### Option B: Bootable Hybrid BIOS+UEFI ISO
 
-Packages the 30 KB kernel, GRUB2 Multiboot 1 config, and the `.asmbin` model into a self-contained bootable ISO. With the local i7-8700B and the available GRUB toolchain, `build/asm-llm-os.iso` is the UEFI image and `build/asm-llm-os-bios.iso` is the BIOS/legacy image; a full toolchain with `grub-pc-bin` can produce one hybrid BIOS+UEFI ISO.
+Packages the 33 KB kernel, GRUB2 Multiboot 1 config, and the `.asmbin` model into a self-contained bootable ISO. With the local i7-8700B and the available GRUB toolchain, `build/asm-llm-os.iso` is the UEFI image and `build/asm-llm-os-bios.iso` is the BIOS/legacy image; a full toolchain with `grub-pc-bin` can produce one hybrid BIOS+UEFI ISO.
 
 ```bash
 make os-iso MODEL=models/qwen3-0.6b-q8_0.asmbin
@@ -306,11 +306,11 @@ All 5 parity prompts (English technical, English concise, Russian UTF-8, arithme
 ### Local QEMU KVM on i7-8700B
 
 The OS has a built-in `/bench` command (25-token prompt, 53 generated tokens
-in this run). Results with the current 29,916-byte kernel:
+in this run). Results with the current 32,680-byte kernel:
 
 | QEMU mode | vCPUs | Prefill | Decode |
 |---|---:|---:|---:|
-| `pc` (default) | **6** | **68.12 tok/s** | **49.71 tok/s** |
+| `pc` (default) | **6** | **68.21 tok/s** | **49.79 tok/s** |
 | `pc`, pinned `taskset -c 0-5` | 6 | 57.62 | 33.40 |
 | `microvm` | 6 | 42.55 | 30.54 |
 | `pc` | 12 | 3.49 | 3.06 |

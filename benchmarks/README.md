@@ -13,8 +13,8 @@ reference for the headline result.
 
 | Threads | ASM prefill | llama.cpp prefill | ASM lead | ASM decode | llama.cpp decode |
 |---:|---:|---:|---:|---:|---:|
-| 6 | 394.72 tok/s | 344.82 tok/s | +14.5% | 39.69 tok/s | 42.33 tok/s |
-| 12 | 416.61 tok/s | 376.04 tok/s | +10.8% | 38.20 tok/s | 48.25 tok/s |
+| 6 | 385.15 tok/s | 341.69 tok/s | +12.7% | 38.81 tok/s | 47.10 tok/s |
+| 12 | 413.86 tok/s | 372.61 tok/s | +11.1% | 38.02 tok/s | 48.55 tok/s |
 
 ## Files
 
@@ -38,8 +38,10 @@ The decode path itself was not modified by the prefill batch optimizations.
 
 ## Full Linux prefill thread matrix (1..12T)
 
-Current ASM binary: `build/asm-llm` (29,800 B, FAST_Q8=1), 512-token prompt,
-64 decoded tokens, 3 repetitions with warmup. Values are medians. `llama.cpp`
+**Pre-merge Qwen3 matrix:** the rows below were sampled on the pre-merge
+29,800-byte binary, 512-token prompt, 64 decoded tokens, 3 repetitions with
+warmup. The merged 37,880-byte binary has post-merge 6T/12T controls above;
+re-run `make bench-threads` for a fresh full matrix. Values are medians. `llama.cpp`
 values marked `*` were affected by the host's `powersave` throttling during
 that particular matrix; the dedicated 6T/12T rows above are the stable
 reference for the headline claim.
@@ -67,11 +69,11 @@ spin-barrier contention in the bare-metal guest.
 ## QEMU bare-metal OS `/bench`
 
 The bare-metal OS has its own `/bench` command. On the i7-8700B, with the
-current 29,916-byte kernel:
+current 32,680-byte kernel:
 
 | QEMU mode | vCPUs | Prefill | Decode |
 |---|---:|---:|---:|
-| `pc` (default) | 6 | 68.12 tok/s | 49.71 tok/s |
+| `pc` (default) | 6 | 68.21 tok/s | 49.79 tok/s |
 | `pc`, pinned `taskset -c 0-5` | 6 | 57.62 | 33.40 |
 | `microvm` | 6 | 42.55 | 30.54 |
 | `pc` | 12 | 3.49 | 3.06 |
