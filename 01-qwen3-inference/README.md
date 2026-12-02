@@ -1,12 +1,12 @@
-# Phase 1: Qwen3-0.6B Inference in a 15 KB Pure x86-64 ELF
+# Phase 1: Qwen3-0.6B Inference in a 30 KB Pure x86-64 ELF
 
 A complete inference engine for **Qwen/Qwen3-0.6B** written in **100% pure x86-64 NASM assembly** for Linux.
 
-- **15,064 bytes** stripped static ELF executable (`FAST_Q8=1`, default: `.text` = 12,401 B, `.rodata` = 2,041 B, `.bss` = 27,408 B) or **14,360 bytes** (`FAST_Q8=0`, legacy FP32-activation mode).
+- **29,800 bytes** stripped static ELF executable (`FAST_Q8=1`, default: `.text` = 25,657 B, `.rodata` = 3,526 B, `.bss` = 35,994,672 B / ~34.3 MiB) or **18,216 bytes** (`FAST_Q8=0`, legacy FP32-activation mode). The large `FAST_Q8=1` BSS is the batch-prefill activation arena; it is zero-initialized and does not inflate the on-disk ELF.
 - **Zero runtime dependencies:** no `gcc`, no `libc`, no `libm`, no dynamic linker, no `.so` files.
 - **Full Qwen3 architecture:** GQA (`16Q / 8KV`, `head_dim = 128`), per-head QK-Norm (`RMSNorm` on Q and K before RoPE), split-half NeoX RoPE (`rope_theta = 1e6`), SwiGLU MLP, tied embeddings / LM head, persistent multi-turn KV-cache (`--chat`), greedy and temperature/top-p sampling.
 - **Built-in BPE tokenizer in assembly:** Fibonacci-hashed open-addressing merge table (`524,288` slots, 100% token-exact match with HuggingFace `AutoTokenizer`), UTF-8 prompt encoding (English, Cyrillic, code, numbers), Qwen3 chat template (default no-think and `--think` reasoning mode), and raw `write()` streaming to stdout.
-- **`FAST_Q8=1` INT8xINT8 AVX2 + F16C engine + zero-libc thread pool:** quantizes activations to Q8_0 once per matmul, runs a 1-row sequential 4-block (`128B`) `vpabsb`+`vpsignb`+`vpmaddubsw`+`vpmaddwd` kernel with monotonic next-row prefetch, auto-detects `.asmbin` v2 FP16 scales (`vcvtph2ps`) and legacy v1 FP32 scales, runs parallel GQA attention over a contiguous head-major KV-cache, and synchronizes workers via a hybrid spin-then-futex lock-free thread pool (`0%` idle CPU in `--chat`). **126.8 tok/s** peak decode (**20.7 tok/s** 1T) on AMD EPYC 7642, **+18% to +36% faster than `llama.cpp` CPU (`Q8_0`) across `1..40T`**, bit-exact across all thread counts.
+- **`FAST_Q8=1` INT8xINT8 AVX2 + F16C engine + zero-libc thread pool:** quantizes activations to Q8_0 once per matmul, runs a 1-row sequential 4-block (`128B`) `vpabsb`+`vpsignb`+`vpmaddubsw`+`vpmaddwd` kernel with monotonic next-row prefetch, auto-detects `.asmbin` v2 FP16 scales (`vcvtph2ps`) and legacy v1 FP32 scales, runs parallel GQA attention over a contiguous head-major KV-cache, and synchronizes workers via a hybrid spin-then-futex lock-free thread pool (`0%` idle CPU in `--chat`). The current 52-token batch prefill reaches **394.72 tok/s at 6T** and **416.61 tok/s at 12T** on the local i7-8700B, ahead of `llama.cpp` by **+14.5%** and **+10.8%** respectively. Historical AMD EPYC decode remains **126.8 tok/s** peak (**20.7 tok/s** 1T), **+18% to +36% faster than `llama.cpp` CPU (`Q8_0`) across `1..40T`**, bit-exact across all thread counts.
 
 ---
 
@@ -61,23 +61,23 @@ Both formats are auto-detected at load time (`model_init`) by `HDR_VERSION` / `H
 
 The exporter also reads sharded checkpoints (`model-0000N-of-0000M.safetensors`, with or without `model.safetensors.index.json`), such as `Qwen/Qwen3-1.7B` and `Qwen/Qwen3-4B`: point `--model-dir` at the download. It quantizes a block of rows at a time, so peak RAM stays far below the checkpoint size, and it refuses models with an untied `lm_head` (`Qwen3-8B` and larger). `make export-check` runs it on fabricated checkpoints (no real weights needed).
 
-### 3. Build the 15 KB Pure x86-64 Binary
+### 3. Build the 30 KB Pure x86-64 Binary
 
 From the repository root, choose the compile-time `FAST_Q8` mode (`FAST_Q8=1` is the default):
 
 ```bash
-# Default fast path: INT8xINT8 AVX2+F16C matmul + parallel GQA attention + contiguous KV-cache (15,064 B)
+# Default fast path: INT8xINT8 AVX2+F16C matmul + 52-token batch prefill (29,800 B)
 make inference test-math FAST_Q8=1
 make check
 
-# Legacy reference path: exact Q8_0 x FP32 activations (14,360 B)
+# Legacy reference path: exact Q8_0 x FP32 activations (18,216 B)
 make inference test-math FAST_Q8=0
 ```
 
 Expected ELF inspection output (`FAST_Q8=1`):
 
 ```text
--rwxr-xr-x 1 user user 15064 build/asm-llm
+-rwxr-xr-x 1 user user 29800 build/asm-llm
 build/asm-llm: ELF 64-bit LSB executable, x86-64, version 1 (SYSV), statically linked, stripped
 There is no dynamic section in this file.
 ```
@@ -225,6 +225,8 @@ Head-to-head decode comparison on **AMD EPYC 7642** (47C online, 256 MiB L3, DDR
 | 32 | 96.63 tok/s | 103.82 ± 0.64 tok/s | **122.51 tok/s** | **1.27x** | **1.18x (+18.0%)** | Exact (64/64) |
 | **40** | **98.50 tok/s** | **105.08 ± 0.08 tok/s** | **125.86 tok/s** *(peak 126.81)* | **1.28x** | **1.20x (+19.8%)** | **Exact (64/64)** |
 
+> Historical decode table: measured on the earlier 15.1 KB binary. Current prefill results are in the **Batched prefill** section; current decode is stable at ~38–40 tok/s on the local 6T/12T runs.
+
 ### Batched prefill
 
 `-b` enables a batched prefill path:
@@ -241,7 +243,13 @@ Measured on `i7-8700B` (6 physical cores / 12 logical CPUs, 512 prompt tokens, Q
 | **6** | **394.72 tok/s** | 344.82 tok/s | **+14.5%** | 39.69 tok/s | 42.33 tok/s |
 | **12** | **416.61 tok/s** | 376.04 tok/s | **+10.8%** | 38.20 tok/s | 48.25 tok/s |
 
-The prefill path now also parallelizes the batch quantizer, RMSNorm, SiLU/residual elementwise passes, and per-token attention preparation (Q/K RMSNorm + RoPE + KV-cache store). Quantization writes directly into the batch buffers, avoiding the former scratch copy; token ranges and 4-row matmul slices are aligned for the `4 rows x 2 tokens` kernel. `-b 1` remains the token-by-token numerical reference; the batched path has the same greedy-token output but is not bit-identical because accumulation order changes. AVX1-only builds fall back to `-b 1` behavior automatically.
+The prefill path now also parallelizes the batch quantizer, RMSNorm, SiLU/residual elementwise passes, and per-token attention preparation (Q/K RMSNorm + RoPE + KV-cache store). Quantization writes directly into the batch buffers, avoiding the former scratch copy; token ranges and 4-row matmul slices are aligned for the `4 rows x 2 tokens` kernel. `-b 1` remains the token-by-token numerical reference; the batched path has the same greedy-token output but is not bit-identical because accumulation order changes. AVX1-only builds fall back to `-b 1` behavior automatically. The batch path adds the following parallel stages:
+
+- Q8_0 quantization of all chunk activations, written directly into per-token batch buffers;
+- RMSNorm and SiLU/residual elementwise passes distributed across the token range;
+- Q/K RMSNorm, RoPE and KV-cache preparation for each prompt token.
+
+The current prefill path was validated with `scripts/test_math.py`, bit-identical batch logits versus the prior ASM path, and identical greedy tokens across `-b 1`, `2`, `4`, `8`, `16`, `52` and `1..12` threads. See the full 1..12-thread matrix in [`../benchmarks/README.md`](../benchmarks/README.md).
 
 The result remains sensitive to the `powersave` governor and thermal state. Interleaved runs and medians are more meaningful than single peak numbers; the 6T/12T rows above are dedicated 9-run medians, not cherry-picked peaks.
 

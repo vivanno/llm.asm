@@ -52,4 +52,13 @@ python3 04-ring1-kernel-surgeon/verifier/kvm_verifier.py --selftest
 
 # Phase 5 KVM verification (when touching 05-ebpf-jev/)
 python3 05-ebpf-jev/testbed/verify_demo.py
+
+# Prefill/thread-scaling regression suite (when touching Phase 1/2 kernels)
+make bench-prefill-quick
+make bench-threads
 ```
+
+Benchmark records belong in `benchmarks/`. State the exact hardware, governor,
+workload, thread count, repetitions, and whether the value is a median or a
+peak. For this project, `powersave` and thermal throttling make single-run
+comparisons misleading; interleave engines where possible and keep raw JSON.

@@ -1,11 +1,11 @@
-# Phase 2: Bare-Metal Bootable Qwen3-0.6B OS in 25 KB of Pure Assembly
+# Phase 2: Bare-Metal Bootable Qwen3-0.6B OS in 30 KB of Pure Assembly
 
 A standalone bootable x86-64 operating system that runs **Qwen/Qwen3-0.6B** directly on hardware or KVM with **no Linux, no Windows, no C, no Rust, and no libc**.
 
-- **27,164 bytes** stripped static Multiboot 1 kernel (`FAST_Q8=1`, default: `.text` = 19,111 B, `.rodata` = 3,700 B, `.bss` = 2.1 MiB `NOBITS`, zero dynamic dependencies), or **26,524 bytes** (`FAST_Q8=0`, legacy Q8_0xFP32).
-- **74–94 ms cold boot** to interactive `asm-llm>` multi-turn chat with persistent KV-cache across turns, all SMP cores online, and the `.asmbin` v2 (`614 MiB` FP16 scales) or v1 (`649 MiB` FP32 scales) model bound zero-copy from physical RAM on 2 MiB huge pages.
+- **29,916 bytes** stripped static Multiboot 1 kernel (`FAST_Q8=1`, default: `.text` = 20,653 B, `.rodata` = 4,916 B, `.bss` = 2.1 MiB `NOBITS`, zero dynamic dependencies). The `FAST_Q8=0` build is smaller and remains available for the legacy FP32-activation path.
+- **58–94 ms cold boot** to interactive `asm-llm>` multi-turn chat with persistent KV-cache across turns, all SMP cores online, and the `.asmbin` v2 (`614 MiB` FP16 scales) or v1 (`649 MiB` FP32 scales) model bound zero-copy from physical RAM on 2 MiB huge pages.
 - **100% token-exact and byte-for-byte parity** with [Phase 1](../01-qwen3-inference/) across `1..32` vCPUs.
-- **134.9 tok/s** decode on QEMU KVM (AMD EPYC 7642, 16 vCPUs; **23.7 tok/s** at 1 vCPU, **118.1 tok/s** at 8 vCPUs, **136.6 tok/s** peak) and **55.4 tok/s** live on a **0 GB disk Proxmox VE VM** (Intel Xeon E5-2670 v3, 12 cores).
+- **134.9 tok/s** decode on QEMU KVM (AMD EPYC 7642, 16 vCPUs; **23.7 tok/s** at 1 vCPU, **118.1 tok/s** at 8 vCPUs, **136.6 tok/s** peak) and **55.4 tok/s** live on a **0 GB disk Proxmox VE VM** (Intel Xeon E5-2670 v3, 12 cores). On the local i7-8700B, use **6 vCPUs** and the built-in `/bench`: **68.1 tok/s prefill / 49.7 tok/s decode**. `12` vCPUs is pathological on this 6c/12t host (SMT contention), and QEMU `microvm` is slower than the standard `pc` machine.
 
 ![Bare-Metal Qwen3-0.6B OS VGA Console](../assets/baremetal-vga.png)
 
@@ -42,7 +42,7 @@ make os-check
 Expected output (`FAST_Q8=1`):
 
 ```text
--rwxr-xr-x 1 user user 27164 build/asm-llm-os.elf
+-rwxr-xr-x 1 user user 29916 build/asm-llm-os.elf
 build/asm-llm-os.elf: ELF 32-bit LSB executable, Intel 80386, version 1 (SYSV), statically linked, stripped
 There is no dynamic section in this file.
 ```
@@ -77,12 +77,20 @@ Powering off bare-metal VM...
 Options: `--smp N`, `--ram SIZE`, `--tcg`, `--kvm`, `--model PATH`, and
 `--kernel PATH`. No disk image or ISO is required for this mode.
 
-### Option A: Instant QEMU KVM Boot (~85 ms)
+On a 6-core / 12-thread desktop, the best local setting is `--smp 6`; do not
+use `--smp 12` unless you have verified the guest's SMP scaling. Pinning QEMU
+to a subset of cores was also slower in local testing. The launcher chooses
+KVM automatically and falls back to TCG if `/dev/kvm` is unavailable.
+
+### Option A: Instant QEMU KVM Boot (~60–95 ms)
+
+The examples below use `SMP=6`, which is the tested setting on a 6-core desktop.
+Use `SMP=16` on the 16-vCPU EPYC host from the historical benchmark table.
 
 Boot directly in the terminal over COM1 serial (`-nographic`):
 
 ```bash
-qemu-system-x86_64 -enable-kvm -cpu host -m 2G -smp 16 \
+qemu-system-x86_64 -enable-kvm -cpu host -m 2G -smp 6 \
   -kernel build/asm-llm-os.elf \
   -initrd models/qwen3-0.6b-q8_0.asmbin \
   -nographic
@@ -91,20 +99,20 @@ qemu-system-x86_64 -enable-kvm -cpu host -m 2G -smp 16 \
 Or use the Makefile shortcut:
 
 ```bash
-make os-run MODEL=models/qwen3-0.6b-q8_0.asmbin SMP=16
+make os-run MODEL=models/qwen3-0.6b-q8_0.asmbin SMP=6
 ```
 
 Run a one-shot batch prompt with clean ACPI shutdown:
 
 ```bash
-make os-run MODEL=models/qwen3-0.6b-q8_0.asmbin SMP=16 \
+make os-run MODEL=models/qwen3-0.6b-q8_0.asmbin SMP=6 \
   CMDLINE='prompt="Explain how a CPU cache works in 3 concise sentences." max_tokens=64 think=0 shutdown=1'
 ```
 
 Open a live **80x25 VGA GUI window** with PS/2 keyboard input:
 
 ```bash
-qemu-system-x86_64 -enable-kvm -cpu host -m 2G -smp 16 \
+qemu-system-x86_64 -enable-kvm -cpu host -m 2G -smp 6 \
   -kernel build/asm-llm-os.elf \
   -initrd models/qwen3-0.6b-q8_0.asmbin \
   -vga std -serial stdio
@@ -112,7 +120,7 @@ qemu-system-x86_64 -enable-kvm -cpu host -m 2G -smp 16 \
 
 ### Option B: Bootable Hybrid BIOS+UEFI ISO
 
-Packages the 25 KB kernel, GRUB2 Multiboot 1 config, and the 649 MiB `.asmbin` model into a single self-contained `~661 MiB` bootable ISO (`build/asm-llm-os.iso`):
+Packages the 30 KB kernel, GRUB2 Multiboot 1 config, and the `.asmbin` model into a self-contained bootable ISO. With the local i7-8700B and the available GRUB toolchain, `build/asm-llm-os.iso` is the UEFI image and `build/asm-llm-os-bios.iso` is the BIOS/legacy image; a full toolchain with `grub-pc-bin` can produce one hybrid BIOS+UEFI ISO.
 
 ```bash
 make os-iso MODEL=models/qwen3-0.6b-q8_0.asmbin
@@ -122,11 +130,11 @@ Boot the ISO in QEMU KVM (SeaBIOS or UEFI OVMF):
 
 ```bash
 # Legacy BIOS (SeaBIOS)
-qemu-system-x86_64 -enable-kvm -cpu host -m 2G -smp 16 \
+qemu-system-x86_64 -enable-kvm -cpu host -m 2G -smp 6 \
   -cdrom build/asm-llm-os.iso -nographic
 
 # UEFI (OVMF)
-qemu-system-x86_64 -enable-kvm -cpu host -m 2G -smp 16 \
+qemu-system-x86_64 -enable-kvm -cpu host -m 2G -smp 6 \
   -bios /usr/share/ovmf/OVMF.fd \
   -cdrom build/asm-llm-os.iso -nographic
 ```
@@ -235,7 +243,9 @@ python3 scripts/verify_os.py --model models/qwen3-0.6b-q8_0.asmbin --run-dir run
 
 All 5 parity prompts (English technical, English concise, Russian UTF-8, arithmetic word problem, `--think` mode) match Phase 1 (`build/asm-llm`) **100% exact** in prompt tokens, generated tokens, and raw UTF-8 bytes.
 
-### KVM SMP Scaling (`FAST_Q8=1`, `.asmbin` v2 FP16 Scales, AMD EPYC 7642, 34 prompt tok, 64 gen tok, greedy)
+### Historical KVM SMP Scaling (`FAST_Q8=1`, `.asmbin` v2 FP16 Scales, AMD EPYC 7642, 34 prompt tok, 64 gen tok, greedy)
+
+> This table is retained from the original EPYC environment. It is not directly comparable to the local i7-8700B `/bench` results below.
 
 | vCPUs (KVM) | SMP Online | Boot Ready (ms) | Boot -> 1st Tok (ms) | Prefill (ms) | Prefill (`tok/s`) | Decode (ms) | Decode (`tok/s`) | Parity vs Phase 1 |
 |---:|---|---:|---:|---:|---:|---:|---:|---|
@@ -247,6 +257,23 @@ All 5 parity prompts (English technical, English concise, Russian UTF-8, arithme
 | 32 | 32/32 | 89.84 | 313.82 | 203.53 | 167.05 | 475.72 | **132.43** *(peak 133.75)* | **Exact (64/64)** |
 
 *(Because `boot.asm` identity-maps guest RAM with 2 MiB huge pages, the bare-metal kernel avoids 4 KiB page-table walks across the 614 MiB model and outperforms both Linux `mmap()` Phase 1 and `llama.cpp` CPU `Q8_0` at every thread count.)*
+
+### Local QEMU KVM on i7-8700B
+
+The OS has a built-in `/bench` command (25-token prompt, 53 generated tokens
+in this run). Results with the current 29,916-byte kernel:
+
+| QEMU mode | vCPUs | Prefill | Decode |
+|---|---:|---:|---:|
+| `pc` (default) | **6** | **68.12 tok/s** | **49.71 tok/s** |
+| `pc`, pinned `taskset -c 0-5` | 6 | 57.62 | 33.40 |
+| `microvm` | 6 | 42.55 | 30.54 |
+| `pc` | 12 | 3.49 | 3.06 |
+
+Use `./scripts/run_os_vm.sh --smp 6` for the tested configuration. The 12-vCPU
+result is a host SMT / spin-barrier contention artifact, not a kernel scaling
+result. For a truly native measurement, boot the USB image on real hardware;
+the VM cannot eliminate hypervisor exits.
 
 ### Live Proxmox VE VM (Intel Xeon E5-2670 v3, 12 Cores, 2 GiB RAM, 0 GB Disk, BIOS GRUB ISO)
 
