@@ -43,15 +43,17 @@ default rel
 
 ; Batched prefill needs the AVX2 INT8 kernels of matmul.asm (FAST_Q8=1, not SSE2=1)
 ; and Qwen3 layers (QWEN35: descriptor-table layers, recurrent DeltaNet: per token)
-%ifdef QWEN35
-%define PREFILL_BATCHED 0
-%elif FAST_Q8 && SSE2 == 0
+%if FAST_Q8 && SSE2 == 0
 %define PREFILL_BATCHED 1
 %else
 %define PREFILL_BATCHED 0
 %endif
 %if PREFILL_BATCHED && !AVX1
+%ifdef QWEN35
+%define HAVE_ATTN_BATCH 0
+%else
 %define HAVE_ATTN_BATCH 1
+%endif
 %else
 %define HAVE_ATTN_BATCH 0
 %endif
@@ -793,20 +795,41 @@ model_init:
     mov     qword [rbx + CTX_BB_X], 0
     mov     rdi, [rbx + CTX_DIM]
     shl     rdi, 3                      ; 2 x dim x 4 (X, XB)
+
+    ; Projection slot: Qwen3 q|k|v; Qwen3.5 max(full q|k|v|gate, DeltaNet qkv|z)
+%ifdef QWEN35
     mov     rax, [rbx + CTX_Q_DIM]
     add     rax, [rbx + CTX_KV_DIM]
     add     rax, [rbx + CTX_KV_DIM]
-    shl     rax, 2
-    add     rdi, rax                    ; + (q + 2kv) x 4
+    add     rax, [rbx + CTX_GATE_DIM]
+    mov     rcx, [rbx + CTX_CONV_DIM]
+    add     rcx, [rbx + CTX_VAL_DIM]
+    cmp     rax, rcx
+    cmovb   rax, rcx
+%else
     mov     rax, [rbx + CTX_Q_DIM]
+    add     rax, [rbx + CTX_KV_DIM]
+    add     rax, [rbx + CTX_KV_DIM]
+%endif
     shl     rax, 2
-    add     rdi, rax                    ; + q x 4
+    add     rdi, rax
+
+    ; Attention / DeltaNet output slot
+%ifdef QWEN35
+    mov     rax, [rbx + CTX_Q_DIM]
+    cmp     rax, [rbx + CTX_VAL_DIM]
+    cmovb   rax, [rbx + CTX_VAL_DIM]
+%else
+    mov     rax, [rbx + CTX_Q_DIM]
+%endif
+    shl     rax, 2
+    add     rdi, rax                    ; + max(q, Hv*Dv) x 4
     mov     rax, [rbx + CTX_HIDDEN_DIM]
     shl     rax, 3
     add     rdi, rax                    ; + 2 x hidden x 4
     mov     rax, [rbx + CTX_HEAD_DIM]
     shl     rax, 2
-    add     rdi, rax                    ; + 2 x (head_dim / 2) x 4
+    add     rdi, rax                    ; + cos + sin: 2 x (head_dim / 2) x 4
     imul    rdi, rdi, PREFILL_BATCH_MAX
     call    sys_mmap_anon
     test    rax, rax
@@ -819,14 +842,33 @@ model_init:
     mov     [rbx + CTX_BB_XB], rax
     add     rax, rcx
     mov     [rbx + CTX_BB_QKV], rax
+
+%ifdef QWEN35
     mov     rcx, [rbx + CTX_Q_DIM]
     add     rcx, [rbx + CTX_KV_DIM]
     add     rcx, [rbx + CTX_KV_DIM]
+    add     rcx, [rbx + CTX_GATE_DIM]
+    mov     rdx, [rbx + CTX_CONV_DIM]
+    add     rdx, [rbx + CTX_VAL_DIM]
+    cmp     rcx, rdx
+    cmovb   rcx, rdx
+%else
+    mov     rcx, [rbx + CTX_Q_DIM]
+    add     rcx, [rbx + CTX_KV_DIM]
+    add     rcx, [rbx + CTX_KV_DIM]
+%endif
     shl     rcx, 2
     imul    rcx, rcx, PREFILL_BATCH_MAX
     add     rax, rcx
     mov     [rbx + CTX_BB_ATT], rax
+
+%ifdef QWEN35
     mov     rcx, [rbx + CTX_Q_DIM]
+    cmp     rcx, [rbx + CTX_VAL_DIM]
+    cmovb   rcx, [rbx + CTX_VAL_DIM]
+%else
+    mov     rcx, [rbx + CTX_Q_DIM]
+%endif
     shl     rcx, 2
     imul    rcx, rcx, PREFILL_BATCH_MAX
     add     rax, rcx
@@ -837,7 +879,7 @@ model_init:
     add     rax, rcx
     mov     [rbx + CTX_BB_COS], rax
     mov     rcx, [rbx + CTX_HEAD_DIM]
-    shl     rcx, 1                      ; (head_dim / 2) x 4
+    shl     rcx, 1                      ; (head_dim / 2) * 4
     imul    rcx, rcx, PREFILL_BATCH_MAX
     add     rax, rcx
     mov     [rbx + CTX_BB_SIN], rax
@@ -2136,10 +2178,16 @@ transformer_prefill:
     jb      .per_token
     cmp     qword [rbx + CTX_BB_X], 0
     je      .per_token
+%ifdef QWEN35
+    cmp     qword [rbx + CTX_TAP_FN], 0  ; layer taps need the per-token walk
+    jne     .per_token
+%endif
+%ifndef QWEN35
     cmp     dword [rbx + CTX_Q4_LAYERS], 0  ; Q4_0 / Q4_K projections (.asmbin v4)
     jne     .per_token
     cmp     dword [rbx + CTX_Q4_EMBED], 0   ; Q4_0 embedding / LM head
     jne     .per_token
+%endif
 
 .chunk_lp:
     test    r13, r13
@@ -2624,6 +2672,7 @@ bb_matmul:
     pop     rbx
     ret
 
+%ifndef QWEN35
 ; ----------------------------------------------------------------------------
 ; void transformer_forward_batch(const uint32 *tokens, uint64 pos0, uint64 B,
 ;                                int compute_logits)
@@ -3019,6 +3068,7 @@ transformer_forward_batch:
     pop     rbp
     pop     rbx
     ret
+%endif
 
 ; Internal: for b in [0, bb_n): BX[b] += BXB[b]  (rbx = &g_ctx)
 bb_residual:
@@ -3278,6 +3328,463 @@ deltanet_heads_range:
     pop     rbx
     ret
 
+%if PREFILL_BATCHED
+; ----------------------------------------------------------------------------
+; void transformer_forward_batch(const uint32 *tokens, uint64 pos0, uint64 B,
+;                                int compute_logits)              [QWEN35]
+; Layer-wise Qwen3.5 prefill.  Dense projections and the MLP run for all B
+; tokens through bb_matmul; the recurrent DeltaNet mixer stays sequential,
+; token by token, because its state and short convolution depend on order.
+; Full-attention layers use the same per-token QK-norm/RoPE/KV/attention code
+; as transformer_forward.  Results are therefore bit-identical to --no-batch
+; (or batch=1 in the bare-metal kernel).
+; ----------------------------------------------------------------------------
+transformer_forward_batch:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, 296                    ; 6 pushes + 296 + ret = 352 -> 16B aligned
+    ; [0] pos0             [8] compute_logits   [16] layer
+    ; [24] layer type      [32] lin_ord           [40] full_ord
+    ; [48] layer_kv_base   [56] att_scale (f32)  [60] gqa_ratio (u32)
+    ; [64] tokens          [72] B                 [80] b
+    ; [88] SX              [96] SQKV              [104] SATT
+    ; [112] SROPE          [120] saved Q          [128] saved ATT
+    ; [136..232] descriptor slots [240] desc      [248] qbase
+    ; [256] saved COS      [264] saved SIN        [272] reserved
+    mov     [rsp + 0], rsi
+    mov     [rsp + 8], rcx
+    mov     [rsp + 64], rdi
+    mov     [rsp + 72], rdx
+    mov     [rel bb_n], rdx
+    lea     rbx, [rel g_ctx]
+    cld
+
+    mov     rax, [rbx + CTX_HEAD_DIM]
+    vcvtsi2ss xmm0, xmm0, rax
+    vsqrtss xmm0, xmm0, xmm0
+    vmovss  xmm1, [rel t_one]
+    vdivss  xmm1, xmm1, xmm0
+    vmovss  [rsp + 56], xmm1
+    mov     rax, [rbx + CTX_N_HEADS]
+    xor     edx, edx
+    div     qword [rbx + CTX_N_KV_HEADS]
+    mov     [rsp + 60], eax
+
+    mov     rax, [rbx + CTX_DIM]
+    shl     rax, 2
+    mov     [rsp + 88], rax             ; SX
+    mov     rax, [rbx + CTX_Q_DIM]
+    add     rax, [rbx + CTX_KV_DIM]
+    add     rax, [rbx + CTX_KV_DIM]
+    add     rax, [rbx + CTX_GATE_DIM]
+    mov     rcx, [rbx + CTX_CONV_DIM]
+    add     rcx, [rbx + CTX_VAL_DIM]
+    cmp     rax, rcx
+    cmovb   rax, rcx
+    shl     rax, 2
+    mov     [rsp + 96], rax             ; SQKV
+    mov     rax, [rbx + CTX_Q_DIM]
+    cmp     rax, [rbx + CTX_VAL_DIM]
+    cmovb   rax, [rbx + CTX_VAL_DIM]
+    shl     rax, 2
+    mov     [rsp + 104], rax            ; SATT
+    mov     rax, [rbx + CTX_HEAD_DIM]
+    shl     rax, 1
+    mov     [rsp + 112], rax            ; one cos/sin table
+    mov     rax, [rbx + CTX_BUF_Q]
+    mov     [rsp + 120], rax
+    mov     rax, [rbx + CTX_BUF_ATT_OUT]
+    mov     [rsp + 128], rax
+    mov     rax, [rbx + CTX_BUF_COS]
+    mov     [rsp + 256], rax
+    mov     rax, [rbx + CTX_BUF_SIN]
+    mov     [rsp + 264], rax
+
+    ; Embeddings and per-position RoPE tables.
+    xor     r12d, r12d
+.emb_lp:
+    cmp     r12, [rsp + 72]
+    jae     .emb_done
+    mov     rax, [rsp + 64]
+    mov     edi, [rax + r12*4]
+    mov     rax, [rbx + CTX_DIM]
+    mov     ecx, [rbx + CTX_SCALE_SHIFT]
+    mov     rdx, rax
+    shr     rdx, cl
+    add     rdx, rax
+    imul    rdi, rdx
+    add     rdi, [rbx + CTX_EMB_PTR]
+    mov     rsi, r12
+    imul    rsi, [rsp + 88]
+    add     rsi, [rbx + CTX_BB_X]
+    mov     rdx, [rbx + CTX_DIM]
+    call    dequant_row_q8_0
+
+    mov     rdi, r12
+    imul    rdi, [rsp + 112]
+    mov     rsi, rdi
+    add     rdi, [rbx + CTX_BB_COS]
+    add     rsi, [rbx + CTX_BB_SIN]
+    mov     rdx, [rbx + CTX_BUF_INV_FREQ]
+    mov     rcx, [rbx + CTX_ROT_DIM]
+    shr     rcx, 1
+    mov     r8, [rsp + 0]
+    add     r8, r12
+    call    compute_rope_cs
+    inc     r12
+    jmp     .emb_lp
+.emb_done:
+
+    mov     qword [rsp + 16], 0
+    mov     qword [rsp + 32], 0
+    mov     qword [rsp + 40], 0
+.layer_lp:
+    mov     rax, [rsp + 16]
+    cmp     rax, [rbx + CTX_N_LAYERS]
+    jae     .layers_done
+
+    imul    rax, rax, DESC_STRIDE
+    add     rax, [rbx + CTX_LAYER_TABLE]
+    mov     [rsp + 240], rax
+    mov     ecx, [rax + DESC_TYPE]
+    mov     [rsp + 24], rcx
+    mov     rdx, [rbx + CTX_MMAP_BASE]
+%assign qbi 0
+%rep N_DESC_SLOTS
+    mov     rcx, [rax + DESC_OFFS + 8*qbi]
+    add     rcx, rdx
+    mov     [rsp + 136 + 8*qbi], rcx
+%assign qbi qbi+1
+%endrep
+
+    ; Input RMSNorm for every token.
+    mov     rdi, [rbx + CTX_BB_XB]
+    mov     rsi, [rbx + CTX_BB_X]
+    mov     rdx, [rsp + 136]
+    mov     rcx, [rsp + 88]
+    mov     r8,  [rbx + CTX_DIM]
+    vmovss  xmm0, [rbx + CTX_RMS_EPS]
+    call    bb_parallel_rmsnorm
+
+    cmp     qword [rsp + 24], LAYER_TYPE_LINEAR_ATTN
+    jne     .full_attn
+
+    ; Recurrent DeltaNet: one token at a time, in order.
+    xor     r12d, r12d
+.dn_tok_lp:
+    cmp     r12, [rsp + 72]
+    jae     .dn_done
+    mov     rsi, r12
+    imul    rsi, [rsp + 88]
+    add     rsi, [rbx + CTX_BB_XB]
+    mov     rdi, [rbx + CTX_BUF_XB]
+    mov     rcx, [rbx + CTX_DIM]
+    rep     movsd
+
+    mov     rax, r12
+    imul    rax, [rsp + 96]
+    add     rax, [rbx + CTX_BB_QKV]
+    mov     [rbx + CTX_BUF_Q], rax
+    mov     rax, r12
+    imul    rax, [rsp + 104]
+    add     rax, [rbx + CTX_BB_ATT]
+    mov     [rbx + CTX_BUF_ATT_OUT], rax
+    lea     rdi, [rsp + 136]
+    mov     rsi, [rsp + 32]
+    call    deltanet_layer
+
+    mov     rsi, [rbx + CTX_BUF_XB]
+    mov     rdi, r12
+    imul    rdi, [rsp + 88]
+    add     rdi, [rbx + CTX_BB_XB]
+    mov     rcx, [rbx + CTX_DIM]
+    rep     movsd
+
+    mov     rax, r12
+    imul    rax, [rsp + 88]
+    mov     rdi, rax
+    mov     rsi, rax
+    add     rdi, [rbx + CTX_BB_X]
+    add     rsi, [rbx + CTX_BB_XB]
+    mov     rdx, [rbx + CTX_DIM]
+    call    vec_add_avx2
+    inc     r12
+    jmp     .dn_tok_lp
+.dn_done:
+    inc     qword [rsp + 32]
+    mov     rax, [rsp + 120]
+    mov     [rbx + CTX_BUF_Q], rax
+    mov     rax, [rsp + 128]
+    mov     [rbx + CTX_BUF_ATT_OUT], rax
+    jmp     .post_attn
+
+.full_attn:
+    ; One fused Q|K|V|gate projection for all tokens.
+    mov     rdi, [rsp + 136 + 2*8]
+    mov     rsi, [rbx + CTX_BB_XB]
+    mov     rdx, [rsp + 88]
+    mov     rcx, [rbx + CTX_DIM]
+    mov     r8,  [rbx + CTX_BB_QKV]
+    mov     r9,  [rsp + 96]
+    mov     rax, [rbx + CTX_Q_DIM]
+    add     rax, [rbx + CTX_KV_DIM]
+    add     rax, [rbx + CTX_KV_DIM]
+    add     rax, [rbx + CTX_GATE_DIM]
+    call    bb_matmul
+
+    mov     rax, [rsp + 40]
+    imul    rax, [rbx + CTX_MAX_SEQ]
+    imul    rax, [rbx + CTX_KV_DIM]
+    shl     rax, 2
+    mov     [rsp + 48], rax             ; layer_kv_base
+
+    xor     r12d, r12d
+.ft_tok_lp:
+    cmp     r12, [rsp + 72]
+    jae     .ft_tok_done
+    mov     rbp, r12
+    imul    rbp, [rsp + 96]
+    add     rbp, [rbx + CTX_BB_QKV]
+
+    ; QK RMSNorm, per head, in place.
+    mov     r13, rbp
+    mov     r14, [rbx + CTX_N_HEADS]
+    mov     r15, [rbx + CTX_HEAD_DIM]
+    shl     r15, 2
+.qn_lp:
+    mov     rdi, r13
+    mov     rsi, r13
+    mov     rdx, [rsp + 136 + 6*8]
+    mov     rcx, [rbx + CTX_HEAD_DIM]
+    vmovss  xmm0, [rbx + CTX_RMS_EPS]
+    call    rmsnorm_avx2
+    add     r13, r15
+    dec     r14
+    jnz     .qn_lp
+
+    mov     r13, [rbx + CTX_Q_DIM]
+    shl     r13, 2
+    add     r13, rbp
+    mov     r14, [rbx + CTX_N_KV_HEADS]
+.kn_lp:
+    mov     rdi, r13
+    mov     rsi, r13
+    mov     rdx, [rsp + 136 + 7*8]
+    mov     rcx, [rbx + CTX_HEAD_DIM]
+    vmovss  xmm0, [rbx + CTX_RMS_EPS]
+    call    rmsnorm_avx2
+    add     r13, r15
+    dec     r14
+    jnz     .kn_lp
+
+    ; Point the split-half RoPE helper at this token's tables.
+    mov     rax, r12
+    imul    rax, [rsp + 112]
+    mov     rcx, rax
+    add     rcx, [rbx + CTX_BB_COS]
+    mov     [rbx + CTX_BUF_COS], rcx
+    add     rax, [rbx + CTX_BB_SIN]
+    mov     [rbx + CTX_BUF_SIN], rax
+
+    mov     rdi, rbp
+    mov     rcx, [rbx + CTX_N_HEADS]
+    call    rope_heads
+    mov     rdi, [rbx + CTX_Q_DIM]
+    shl     rdi, 2
+    add     rdi, rbp
+    mov     rcx, [rbx + CTX_N_KV_HEADS]
+    call    rope_heads
+
+    ; Store K/V head-major at cache[full_ord, kv_h, pos0 + b].
+    mov     rcx, [rbx + CTX_HEAD_DIM]
+    shl     rcx, 2                      ; head_bytes
+    mov     rax, [rsp + 0]
+    add     rax, r12
+    imul    rax, rcx
+    add     rax, [rsp + 48]
+    mov     rdi, [rbx + CTX_BUF_K_CACHE]
+    add     rdi, rax
+    mov     rdx, [rbx + CTX_BUF_V_CACHE]
+    add     rdx, rax
+    mov     rsi, [rbx + CTX_Q_DIM]
+    shl     rsi, 2
+    add     rsi, rbp                    ; k
+    mov     r8, [rbx + CTX_KV_DIM]
+    shl     r8, 2
+    add     r8, rsi                     ; v
+    mov     r9, [rbx + CTX_MAX_SEQ]
+    imul    r9, rcx                     ; kv_head_stride
+    mov     r10, [rbx + CTX_N_KV_HEADS]
+.kv_h_lp:
+    xor     r11d, r11d
+.kv_c_lp:
+    cmp     r11, rcx
+    jae     .kv_h_next
+    vmovups ymm0, [rsi + r11]
+    vmovups ymm1, [r8 + r11]
+    vmovups [rdi + r11], ymm0
+    vmovups [rdx + r11], ymm1
+    add     r11, 32
+    jmp     .kv_c_lp
+.kv_h_next:
+    add     rsi, rcx
+    add     r8, rcx
+    add     rdi, r9
+    add     rdx, r9
+    dec     r10
+    jnz     .kv_h_lp
+
+    mov     [rbx + CTX_BUF_Q], rbp
+    mov     rax, r12
+    imul    rax, [rsp + 104]
+    add     rax, [rbx + CTX_BB_ATT]
+    mov     [rbx + CTX_BUF_ATT_OUT], rax
+
+    ; Attention over the full cache; two GQA heads per item when the ratio is even.
+    mov     eax, [rsp + 60]
+    not     eax
+    and     eax, 1
+    mov     [rel ga_pair], rax
+    mov     rcx, [rbx + CTX_N_HEADS]
+    test    eax, eax
+    jz      .ga_single
+    shr     rcx, 1
+.ga_single:
+    mov     edx, [rsp + 60]
+    shl     rdx, 32
+    mov     eax, [rsp + 56]
+    or      rdx, rax
+    mov     rdi, [rsp + 48]
+    mov     rsi, [rsp + 0]
+    add     rsi, r12
+    call    tp_gqa_attn
+    mov     qword [rel ga_pair], 0
+
+    ; Output gate: att_out *= sigmoid(gate).
+    cmp     qword [rbx + CTX_GATE_DIM], 0
+    je      .no_gate
+    mov     rsi, [rbx + CTX_Q_DIM]
+    shl     rsi, 2
+    add     rsi, rbp
+    mov     rcx, [rbx + CTX_KV_DIM]
+    shl     rcx, 2
+    add     rsi, rcx
+    add     rsi, rcx
+    mov     rdi, [rbx + CTX_BUF_ATT_OUT]
+    mov     rdx, [rbx + CTX_Q_DIM]
+    call    sigmoid_mul_avx2
+.no_gate:
+    inc     r12
+    jmp     .ft_tok_lp
+.ft_tok_done:
+
+    mov     rax, [rsp + 120]
+    mov     [rbx + CTX_BUF_Q], rax
+    mov     rax, [rsp + 128]
+    mov     [rbx + CTX_BUF_ATT_OUT], rax
+
+    ; Output projection and residual for all tokens.
+    mov     rdi, [rsp + 136 + 3*8]
+    mov     rsi, [rbx + CTX_BB_ATT]
+    mov     rdx, [rsp + 104]
+    mov     rcx, [rbx + CTX_Q_DIM]
+    mov     r8,  [rbx + CTX_BB_XB]
+    mov     r9,  [rsp + 88]
+    mov     rax, [rbx + CTX_DIM]
+    call    bb_matmul
+    call    bb_residual
+    inc     qword [rsp + 40]
+
+.post_attn:
+    ; Post-attention RMSNorm for all tokens.
+    mov     rdi, [rbx + CTX_BB_XB]
+    mov     rsi, [rbx + CTX_BB_X]
+    mov     rdx, [rsp + 144]
+    mov     rcx, [rsp + 88]
+    mov     r8,  [rbx + CTX_DIM]
+    vmovss  xmm0, [rbx + CTX_RMS_EPS]
+    call    bb_parallel_rmsnorm
+
+    ; Fused gate|up for all tokens.
+    mov     rdi, [rsp + 136 + 4*8]
+    mov     rsi, [rbx + CTX_BB_XB]
+    mov     rdx, [rsp + 88]
+    mov     rcx, [rbx + CTX_DIM]
+    mov     r8,  [rbx + CTX_BB_GU]
+    mov     r9,  [rbx + CTX_HIDDEN_DIM]
+    shl     r9, 3
+    mov     rax, [rbx + CTX_HIDDEN_DIM]
+    add     rax, rax
+    call    bb_matmul
+
+    mov     rdi, [rbx + CTX_BB_GU]
+    mov     rsi, [rbx + CTX_HIDDEN_DIM]
+    shl     rsi, 3
+    mov     rdx, [rbx + CTX_HIDDEN_DIM]
+    call    bb_parallel_silu
+
+    ; Down projection and residual for all tokens.
+    mov     rdi, [rsp + 136 + 5*8]
+    mov     rsi, [rbx + CTX_BB_GU]
+    mov     rdx, [rbx + CTX_HIDDEN_DIM]
+    shl     rdx, 3
+    mov     rcx, [rbx + CTX_HIDDEN_DIM]
+    mov     r8,  [rbx + CTX_BB_XB]
+    mov     r9,  [rsp + 88]
+    mov     rax, [rbx + CTX_DIM]
+    call    bb_matmul
+    call    bb_residual
+
+    inc     qword [rsp + 16]
+    jmp     .layer_lp
+
+.layers_done:
+    cmp     qword [rsp + 8], 0
+    je      .done
+
+    mov     rsi, [rsp + 72]
+    dec     rsi
+    imul    rsi, [rsp + 88]
+    add     rsi, [rbx + CTX_BB_X]
+    mov     rdi, [rbx + CTX_BUF_X]
+    mov     rcx, [rbx + CTX_DIM]
+    rep     movsd
+
+    mov     rdi, [rbx + CTX_BUF_X]
+    mov     rsi, [rbx + CTX_BUF_X]
+    mov     rdx, [rbx + CTX_FINAL_NORM_PTR]
+    mov     rcx, [rbx + CTX_DIM]
+    vmovss  xmm0, [rbx + CTX_RMS_EPS]
+    call    rmsnorm_avx2
+    mov     rdi, [rbx + CTX_LMHEAD_PTR]
+    mov     rsi, [rbx + CTX_BUF_X]
+    mov     rdx, [rbx + CTX_BUF_LOGITS]
+    mov     rcx, [rbx + CTX_VOCAB_SIZE]
+    mov     r8,  [rbx + CTX_DIM]
+    call    tp_matmul_q8_0
+
+.done:
+    mov     rax, [rsp + 120]
+    mov     [rbx + CTX_BUF_Q], rax
+    mov     rax, [rsp + 128]
+    mov     [rbx + CTX_BUF_ATT_OUT], rax
+    mov     rax, [rsp + 256]
+    mov     [rbx + CTX_BUF_COS], rax
+    mov     rax, [rsp + 264]
+    mov     [rbx + CTX_BUF_SIN], rax
+    add     rsp, 296
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+%endif
 %endif
 %if FAST_Q8
 ; ----------------------------------------------------------------------------

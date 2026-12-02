@@ -57,9 +57,7 @@ default rel
 %ifndef FAST_Q8
 %define FAST_Q8 1
 %endif
-
 %include "isa.inc"
-
 
 %ifndef Q8_PREFETCH
 %define Q8_PREFETCH prefetcht0
@@ -87,11 +85,9 @@ global q8_xsum_ptr
 global matmul_q4k_range
 %endif
 global quantize_x_q8_0_to
-%ifndef QWEN35
 global matmul_q8_0_batch_range
 global q8b_xq
 global q8b_xs
-%endif
 %endif
 global dequant_row_q8_0
 global matmul_q8_0_range
@@ -1001,8 +997,7 @@ matmul_q4_dispatch:
 
 %endif
 
-%ifndef QWEN35
-; Batched prefill only (transformer.asm prefills per token in the qwen35 kernel)
+; Batched prefill (Qwen3 and the dense Qwen3.5 projections)
 ; ----------------------------------------------------------------------------
 ; void matmul_q8_0_batch_range(const void *W, (unused), float *out,
 ;                              uint64 K, uint64 r0, uint64 r1)
@@ -1109,10 +1104,6 @@ matmul_q8_0_range_any:
     cmp     qword [rel q8b_n], 0
     jne     matmul_q8_0_batch_range
     jmp     matmul_q8_0_range
-%else
-matmul_q8_0_range_any:
-    jmp     matmul_q8_0_range
-%endif
 
 %else
 ; ----------------------------------------------------------------------------
@@ -1497,12 +1488,10 @@ alignb 64
 q8_xs:        resb (Q8_MAX_K / 32) * 4
 alignb 64
 q8_xsum:      resb (Q8_MAX_K / 32) * 4
-%ifndef QWEN35
 alignb 64
 q8b_xq:       resb Q8B_MAX_N * Q8B_XQ_STRIDE
 alignb 64
 q8b_xs:       resb Q8B_MAX_N * Q8B_XS_STRIDE
-%endif
 %endif
 alignb 8
 q8b_n:          resq 1                  ; 0 = 1-token matmul, else batch size

@@ -274,6 +274,14 @@
 %define CTX_TOK_NL          560
 %define CTX_TOK_NL2         568
 %define CTX_TPL_THINK_NL    576         ; 1: think=1 appends "<think>\n" (Qwen3.5 template); 0: nothing (Qwen3)
+; Batched-prefill activation buffers (PREFILL_BATCH_MAX tokens each)
+%define CTX_BB_X            584         ; [B][dim]           residual stream
+%define CTX_BB_XB           592         ; [B][dim]           normed input / matmul out
+%define CTX_BB_QKV          600         ; [B][proj]          fused q|k|v|gate or qkv|z
+%define CTX_BB_ATT          608         ; [B][max(q,val)]    attention / DeltaNet output
+%define CTX_BB_GU           616         ; [B][2*hidden]      fused gate|up
+%define CTX_BB_COS          624         ; [B][head_dim/2]    RoPE cos per position
+%define CTX_BB_SIN          632         ; [B][head_dim/2]    RoPE sin per position
 %define CTX_SIZE            640
 %else
 ; Q4_0 / Q4_K (v4): row_stride(K) = (K >> q4) + (K >> scale_shift), q4 = 1 for Q4, 0 for Q8_0

@@ -1,0 +1,26 @@
+{
+  "date": "2026-12-02",
+  "host": {
+    "cpu": "Intel Core i7-8700B",
+    "cores_threads": "6C/12T",
+    "l3": "12 MiB",
+    "governor": "powersave",
+    "accel": "KVM"
+  },
+  "workload": {
+    "model": "Qwen3.5-2B Q8_0 .asmbin v3",
+    "prompt_tokens": 74,
+    "prompt_chunks": "32 + 32 + 10",
+    "max_tokens": 1,
+    "vcpus": 6,
+    "reps": 3,
+    "cpu_list": "0-11"
+  },
+  "batch_1_tok_s": [17.88, 22.25, 22.31],
+  "batch_32_tok_s": [59.96, 59.10, 59.02],
+  "correctness": {
+    "verify_qwen35_smp_1_8": "PASS",
+    "batch_1_vs_32": "identical prompt/generated token ids and identical top-5 logits for 16 generated tokens",
+    "delta_net": "sequential per token; dense projections and MLP batched"
+  }
+}

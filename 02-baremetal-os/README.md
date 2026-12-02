@@ -187,7 +187,7 @@ Pass via QEMU `-append "..."`, `make os-run CMDLINE='...'`, or `make os-iso CMDL
 | `selftest=0\|1` | `0` | UEFI boots: also run the RAM read/write and heap allocation tests above 4 GiB (skips the loaded model) |
 | `taps=0\|1` | `0` | qwen35 kernel only: print one `TAP` line (f64 sum, sum of abs, sum of squares, first 8 values) per layer and position, for comparison with a reference via `scripts/diff_taps.py` |
 | `logits=0\|1` | `0` | qwen35 kernel only: print the top-5 logits (`LG id:f32bits`) of every sampled token |
-| `batch=N` | `32` | Prefill chunk size (`0`/`1` = token by token). Batched prefill parallelizes activation quantization, RMSNorm, SiLU, residuals, attention preparation and GQA head jobs; logits remain bit-identical. |
+| `batch=N` | `32` | Prefill chunk size for Qwen3 and Qwen3.5 (`0`/`1` = token by token). Qwen3 batches/parallelizes dense stages and GQA attention; Qwen3.5 batches dense projections/MLP while keeping Gated DeltaNet sequential. Logits remain bit-identical. |
 
 ---
 
@@ -210,7 +210,7 @@ Phase 2 compiles the exact same `shared/math.asm`, `shared/matmul.asm`, `shared/
 
 ## Qwen3.5-2B
 
-Qwen3.5-2B is a hybrid model: 18 Gated DeltaNet layers (linear attention with a recurrent state and a short causal convolution) and 6 full-attention layers with an output gate and partial RoPE, tied embeddings, 248k vocabulary. It runs on a second kernel that is selected at build time, like `FAST_Q8`: `make os-qwen35` (equivalent to `make os MODEL_ARCH=qwen35`) assembles the shared sources with `-DQWEN35=1` and writes `build/asm-llm-os-qwen35.elf` (34,632 bytes with `FAST_Q8=1`, 33,992 with `FAST_Q8=0`). The default build is unchanged: it produces the same kernel as `main`, byte for byte, and reads `.asmbin` v1/v2. The qwen35 kernel reads only `.asmbin` v3 (layout in [scripts/ASMBIN_V3.md](../scripts/ASMBIN_V3.md)) and rejects other versions. At load it checks the v3 header, the layer descriptor table and every tensor extent against the module size, and stops with an `error: ...` line if the file is damaged or has a shape it cannot run.
+Qwen3.5-2B is a hybrid model: 18 Gated DeltaNet layers (linear attention with a recurrent state and a short causal convolution) and 6 full-attention layers with an output gate and partial RoPE, tied embeddings, 248k vocabulary. It runs on a second kernel selected at build time, like `FAST_Q8`: `make os-qwen35` (equivalent to `make os MODEL_ARCH=qwen35`) assembles the shared sources with `-DQWEN35=1` and writes `build/asm-llm-os-qwen35.elf` (45,128 bytes with `FAST_Q8=1`, 37,112 with `FAST_Q8=0`). The Qwen3 kernel reads `.asmbin` v1/v2; the qwen35 kernel reads only `.asmbin` v3 (layout in [scripts/ASMBIN_V3.md](../scripts/ASMBIN_V3.md)) and rejects other versions. At load it checks the v3 header, the layer descriptor table and every tensor extent against the module size, and stops with an `error: ...` line if the file is damaged or has a shape it cannot run.
 
 ```bash
 # Export (Qwen3.5 is detected from config.json and written as v3, about 2.0 GB)
@@ -237,12 +237,12 @@ Checks:
 - Greedy tokens are identical across vCPU counts on the prompts tried.
 - Against the Hugging Face float32 reference, three longer prompts (Italian, code with indentation, a 150-token paragraph; 32 generated tokens each) follow the reference until one position each (tokens 21, 31 and 5), where the reference's two best candidates were 0.004, 0.076 and 0.033 logit apart; the text stays coherent. On the code prompt the logit difference to the reference is about 0.085 rms, the same size as for an independent numpy int8 emulation of this kernel (0.079), so the flips look like W8A8 rounding noise. This was analysed in depth on that one prompt only.
 
-Measured on QEMU KVM (AMD Ryzen AI 9 HX 370 host): decode about 30 to 34 tok/s at 8 vCPUs (32 to 64 generated tokens) and about 19 tok/s at 1 vCPU; prefill about 37 tok/s (it runs token by token).
+Batched prefill is enabled by default. On the i7-8700B benchmark host, a 74-token prompt at 6 vCPUs measures 22.25 tok/s with `batch=1` and 59.10 tok/s with `batch=32` (3 runs, median). Dense projections and the MLP are batched across tokens; Gated DeltaNet remains sequential because its recurrent state depends on token order. See [`benchmarks/2026-12-02-qwen35-batched-prefill.md`](../benchmarks/2026-12-02-qwen35-batched-prefill.md).
 
 Limits:
 - The tokenizer has no regex pre-tokenizer, so text is merged as one BPE stream. On 83 test prompts (21 run through the kernel, the rest through a replica of its merge algorithm) 29% tokenized differently from the Hugging Face tokenizer; the differences were whitespace runs, indentation and word-boundary re-segmentation, and prose prompts matched. Code and indented text are the likely trouble spots.
 - Needs 4 GiB of guest RAM.
-- Prefill is not batched.
+- Dense prefill is batched; the 18 Gated DeltaNet layers still run token by token inside each batch chunk.
 - Tested at positions up to about 190. Sampling with `temp` > 0 was not tested for this model.
 - `FAST_Q8=1` (the default) is the configuration that was tested most. `FAST_Q8=0` passes `scripts/verify_qwen35.py` at 1 and 8 vCPUs.
 
