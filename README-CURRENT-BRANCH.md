@@ -8,7 +8,7 @@ used to advertise this branch's local performance work.
 
 - Model: **Qwen3-0.6B Q8_0** only.
 - Weights and activations: **Q8_0**.
-- Q4_0/Q4_K and Qwen3.5 are out of scope for this branch.
+- Qwen3.5 is out of scope for this branch.
 - Main upstream feature work remains in `main`; this branch contains the Qwen3
   prefill/decode optimization work.
 
@@ -97,6 +97,7 @@ make os FAST_Q8=1
 - Branch: `perf/prefill-parallel-qwen3`
 - Fork: `vivanno/llm.asm`
 - Upstream: `alesha-pro/llm.asm`
-- `main`/`origin/main`/`upstream/main` are synchronized at `d6bd139`,
-  the upstream commit used for the merge.
+- `main`/`origin/main`/`upstream/main` are now at `2a1ebaa` (upstream
+  update after this branch was created). This branch is not rebased onto
+  that newer main yet; rebasing/merging is a separate step.
 - The root `README.md` is intentionally left as the upstream project README.
