@@ -57,6 +57,7 @@ section .text
 global tp_init
 global tp_shutdown
 global tp_matmul_q8_0
+global tp_run_tokens
 %if FAST_Q8
 global tp_gqa_attn
 %endif
@@ -222,6 +223,39 @@ tp_init:
     jne     .worker_exit
     mov     r13d, eax                   ; latch new generation
 
+    ; Generic token-range job (RMSNorm / quantization / SiLU / residual).
+    cmp     dword [rel tp_task], 5
+    jne     .row_partition
+    mov     rcx, [rel tp_M]
+    mov     r8, [rel tp_n_threads]
+    lea     r9, [r8 - 1]
+    mov     rax, rcx
+    imul    rax, r12
+    add     rax, r9
+    xor     edx, edx
+    div     r8
+    mov     r14, rax                    ; b0
+    lea     rax, [r12 + 1]
+    cmp     rax, r8
+    je      .token_last
+    imul    rax, rcx
+    add     rax, r9
+    xor     edx, edx
+    div     r8
+    mov     r15, rax                    ; b1
+    jmp     .token_run
+.token_last:
+    mov     r15, rcx
+.token_run:
+    cmp     r15, r14
+    jle     .job_done
+    mov     rdi, r14
+    mov     rsi, r15
+    mov     rdx, r12
+    call    [rel tp_job_fn]
+    jmp     .job_done
+
+.row_partition:
     ; Deterministic balanced row/head slice [r0, r1) for tid = r12
     mov     rcx, [rel tp_M]
     mov     r8, [rel tp_n_threads]
@@ -245,6 +279,7 @@ tp_init:
     div     r8
     mov     r15, rax                    ; r1
     jmp     .run_slice
+
 %else
     mov     r9, rcx
     shr     r9, 2                       ; blocks4 = M / 4
@@ -363,6 +398,7 @@ tp_matmul_q8_0:
     mov     [rel tp_out], rdx
     mov     [rel tp_M], rcx
     mov     [rel tp_K], r8
+    mov     dword [rel tp_task], 0
 
     ; Release barrier: atomically increment generation and capture new gen in r12d
     mov     r12d, 1
@@ -483,6 +519,7 @@ tp_gqa_attn:
     mov     [rel tp_out], rdx
     mov     [rel tp_M], rcx
     mov     qword [rel tp_K], 0         ; K == 0 -> gqa_attn_range job
+    mov     dword [rel tp_task], 1
 
     mov     r12d, 1
     lock xadd dword [rel tp_gen], r12d
@@ -505,6 +542,87 @@ tp_gqa_attn:
     xor     ecx, ecx                    ; h0 = 0
     jmp     gqa_attn_range
 %endif
+
+; ----------------------------------------------------------------------------
+; void tp_run_tokens(void (*fn)(uint64 b0, uint64 b1), uint64 B)
+; Runs one balanced token range per thread.  Callbacks must not enter the pool.
+; ----------------------------------------------------------------------------
+tp_run_tokens:
+    mov     [rel tp_job_fn], rdi
+    mov     [rel tp_M], rsi
+    mov     dword [rel tp_task], 5
+
+    mov     rax, [rel tp_n_threads]
+    cmp     rax, 1
+    jg      .multi
+    xor     edi, edi
+    mov     rsi, [rel tp_M]
+    xor     edx, edx
+    jmp     [rel tp_job_fn]
+.multi:
+    push    rbx
+    push    r12
+    sub     rsp, 8
+    mov     rbx, rax
+
+    mov     r12d, 1
+    lock xadd dword [rel tp_gen], r12d
+    inc     r12d
+
+    cmp     dword [rel tp_waiters], 0
+    je      .run_main
+    lea     rdi, [rel tp_gen]
+    mov     esi, FUTEX_WAKE_PRIVATE
+    mov     edx, FUTEX_WAKE_ALL
+    xor     r10d, r10d
+    xor     r8d, r8d
+    xor     r9d, r9d
+    mov     eax, SYS_futex
+    syscall
+
+.run_main:
+    mov     rax, [rel tp_M]
+    lea     rax, [rax + rbx - 1]
+    xor     edx, edx
+    div     rbx
+    test    rax, rax
+    jz      .wait
+    xor     edi, edi
+    mov     rsi, rax
+    xor     edx, edx
+    call    [rel tp_job_fn]
+.wait:
+    lea     rdi, [rel tp_done_arr]
+    mov     r8, 1
+    mov     r9d, [rel tp_wait_spin]
+.wait_tid:
+    cmp     r8, rbx
+    jae     .all_done
+    mov     rdx, r8
+    shl     rdx, 6
+.spin_tid:
+    cmp     dword [rdi + rdx], r12d
+    je      .next_tid
+    test    r9d, r9d
+    jz      .yield_tid
+    pause
+    dec     r9d
+    jmp     .spin_tid
+.yield_tid:
+    mov     eax, SYS_sched_yield
+    syscall
+    mov     r9d, WAIT_SPIN_RETRY
+    jmp     .spin_tid
+.next_tid:
+    inc     r8
+    jmp     .wait_tid
+.all_done:
+    lfence
+    add     rsp, 8
+    pop     r12
+    pop     rbx
+    ret
+
 
 ; ----------------------------------------------------------------------------
 ; uint64 tp_cgroup_cpus(void)
@@ -922,8 +1040,10 @@ tp_n_threads:   resq 1
 tp_W:         resq 1
 tp_x:         resq 1
 tp_out:       resq 1
+tp_job_fn:    resq 1
 tp_M:         resq 1
 tp_K:         resq 1
+tp_task:      resd 1
 
 alignb 64
 tp_waiters:   resd 1

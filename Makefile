@@ -89,6 +89,16 @@ P1_SHARED_OBJS := \
 	$(BUILD)/pretok.o \
 	$(BUILD)/transformer.o
 
+# Batched GQA attention (AVX2/FMA, Qwen3 GQA ratio 2, head_dim 128).
+ifeq ($(FAST_Q8),1)
+ifeq ($(AVX1),0)
+ifeq ($(SSE2),0)
+P1_SHARED_OBJS += $(BUILD)/attn_batch.o
+BATCH_ATTN_OBJ := $(BUILD)/attn_batch.o
+endif
+endif
+endif
+
 P1_OBJS := $(P1_SHARED_OBJS) $(BUILD)/main.o
 
 TEST_OBJS := \
@@ -127,6 +137,10 @@ OS_OBJS := \
 	$(OS_BUILD)/tokenizer.o \
 	$(OS_BUILD)/transformer.o \
 	$(OS_BUILD)/ctxshift.o
+
+ifneq ($(BATCH_ATTN_OBJ),)
+OS_OBJS += $(OS_BUILD)/attn_batch.o
+endif
 
 # --- Phase 3: Pure x86-64 Mini-GPT Training & Inference Engine (32 KB ELF) ---
 P3_DIR       := 03-minigpt-train
@@ -207,6 +221,9 @@ $(OS_BUILD)/math.o: $(SHARED_DIR)/math.asm $(SHARED_DIR)/isa.inc $(SHARED_DIR)/s
 	$(NASM) $(OS_AFLAGS) $< -o $@
 
 $(OS_BUILD)/matmul.o: $(SHARED_DIR)/$(MATMUL_SRC).asm $(SHARED_DIR)/isa.inc $(FAST_Q8_STAMP) | $(OS_BUILD)
+	$(NASM) $(OS_AFLAGS) $< -o $@
+
+$(OS_BUILD)/attn_batch.o: $(SHARED_DIR)/attn_batch.asm $(SHARED_DIR)/constants.inc $(FAST_Q8_STAMP) | $(OS_BUILD)
 	$(NASM) $(OS_AFLAGS) $< -o $@
 
 $(OS_BUILD)/tokenizer.o: $(SHARED_DIR)/tokenizer.asm $(SHARED_DIR)/constants.inc | $(OS_BUILD)

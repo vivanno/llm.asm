@@ -39,6 +39,7 @@ section .text
 global smp_init
 global tp_shutdown
 global tp_matmul_q8_0
+global tp_run_tokens
 %if FAST_Q8
 global tp_gqa_attn
 %endif
@@ -580,6 +581,39 @@ ap_entry64:
     cmp     r12, r8
     jae     .job_done
 
+    ; Generic token-range job (RMSNorm / quantization / SiLU / residual).
+    cmp     dword [rel tp_task], 5
+    jne     .row_partition
+    mov     rcx, [rel tp_M]
+    mov     r8, [rel tp_n_threads]
+    lea     r9, [r8 - 1]
+    mov     rax, rcx
+    imul    rax, r12
+    add     rax, r9
+    xor     edx, edx
+    div     r8
+    mov     r14, rax                    ; b0
+    lea     rax, [r12 + 1]
+    cmp     rax, r8
+    je      .token_last
+    imul    rax, rcx
+    add     rax, r9
+    xor     edx, edx
+    div     r8
+    mov     r15, rax                    ; b1
+    jmp     .token_run
+.token_last:
+    mov     r15, rcx
+.token_run:
+    cmp     r15, r14
+    jle     .job_done
+    mov     rdi, r14
+    mov     rsi, r15
+    mov     rdx, r12
+    call    [rel tp_job_fn]
+    jmp     .job_done
+
+.row_partition:
     ; Deterministic balanced row/head slice [r0, r1) for tid = r12
     mov     rcx, [rel tp_M]
 %if FAST_Q8
@@ -600,6 +634,7 @@ ap_entry64:
     div     r8
     mov     r15, rax                    ; r1
     jmp     .run_slice
+
 %else
     mov     r9, rcx
     shr     r9, 2                       ; blocks4 = M / 4
@@ -722,6 +757,7 @@ tp_matmul_q8_0:
     mov     [rel tp_out], rdx
     mov     [rel tp_M], rcx
     mov     [rel tp_K], r8
+    mov     dword [rel tp_task], 0
 
     ; Full memory barrier + broadcast new generation to all spinning APs
     mov     r12d, 1
@@ -828,6 +864,7 @@ tp_gqa_attn:
     mov     [rel tp_out], rdx
     mov     [rel tp_M], rcx
     mov     qword [rel tp_K], 0
+    mov     dword [rel tp_task], 1
 
     mov     r12d, 1
     lock xadd dword [rel tp_gen], r12d
@@ -854,6 +891,7 @@ tp_deltanet:
     mov     rbx, rax
     mov     [rel tp_M], rdi
     mov     qword [rel tp_K], 1
+    mov     dword [rel tp_task], 2
     mov     r12d, 1
     lock xadd dword [rel tp_gen], r12d
     inc     r12d
@@ -863,6 +901,67 @@ tp_deltanet:
     xor     edi, edi                    ; h0 = 0
     jmp     deltanet_heads_range
 %endif
+
+; ----------------------------------------------------------------------------
+; void tp_run_tokens(void (*fn)(uint64 b0, uint64 b1), uint64 B)
+; Runs one balanced token range per online core.  Callbacks must not enter SMP.
+; ----------------------------------------------------------------------------
+tp_run_tokens:
+    mov     [rel tp_job_fn], rdi
+    mov     [rel tp_M], rsi
+    mov     dword [rel tp_task], 5
+
+    mov     rax, [rel tp_n_threads]
+    cmp     rax, 1
+    jg      .multi
+    xor     edi, edi
+    mov     rsi, [rel tp_M]
+    xor     edx, edx
+    jmp     [rel tp_job_fn]
+.multi:
+    push    rbx
+    push    r12
+    sub     rsp, 8
+    mov     rbx, rax
+
+    mov     r12d, 1
+    lock xadd dword [rel tp_gen], r12d
+    inc     r12d
+
+.run_main:
+    mov     rax, [rel tp_M]
+    lea     rax, [rax + rbx - 1]
+    xor     edx, edx
+    div     rbx
+    test    rax, rax
+    jz      .wait
+    xor     edi, edi
+    mov     rsi, rax
+    xor     edx, edx
+    call    [rel tp_job_fn]
+.wait:
+    lea     rdi, [rel tp_done_arr]
+    mov     rcx, 1
+.wait_tid:
+    cmp     rcx, rbx
+    jae     .all_done
+    mov     rdx, rcx
+    shl     rdx, 6
+.spin_tid:
+    cmp     dword [rdi + rdx], r12d
+    je      .next_tid
+    pause
+    jmp     .spin_tid
+.next_tid:
+    inc     rcx
+    jmp     .wait_tid
+.all_done:
+    lfence
+    add     rsp, 8
+    pop     r12
+    pop     rbx
+    ret
+
 
 ; ============================================================================
 ; Position-Independent 16-bit -> 32-bit -> 64-bit AP Trampoline (copied to 0x8000)
@@ -965,8 +1064,10 @@ tp_n_threads:      resq 1
 tp_W:              resq 1
 tp_x:              resq 1
 tp_out:            resq 1
+tp_job_fn:         resq 1
 tp_M:              resq 1
 tp_K:              resq 1
+tp_task:           resd 1
 
 alignb 64
 tp_done_arr:       resb OS_MAX_CPUS * 64

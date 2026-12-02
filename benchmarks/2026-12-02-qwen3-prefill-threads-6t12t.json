@@ -1,0 +1,142 @@
+{
+  "params": {
+    "n_prompt": 512,
+    "decode_tokens": 64,
+    "batch": 52,
+    "threads": [
+      6,
+      12
+    ],
+    "reps": 5,
+    "warmup": 1,
+    "cpu_list": "0-11",
+    "model": "/home/vivanno/Documents/ChatGPT/llama.asm/models/qwen3-0.6b-q8_0.asmbin",
+    "gguf": null,
+    "asm": "/tmp/llm-pr1/build/asm-llm",
+    "baseline_asm": "/tmp/llm-prefill-mr/build-base/asm-llm",
+    "engines": [
+      "asm",
+      "baseline"
+    ]
+  },
+  "summary": {
+    "6": {
+      "asm": {
+        "prefill_median": 278.17,
+        "decode_median": 43.78
+      },
+      "baseline": {
+        "prefill_median": 260.3,
+        "decode_median": 43.63
+      }
+    },
+    "12": {
+      "asm": {
+        "prefill_median": 303.3,
+        "decode_median": 41.71
+      },
+      "baseline": {
+        "prefill_median": 256.65,
+        "decode_median": 41.19
+      }
+    }
+  },
+  "results": {
+    "6": {
+      "asm": {
+        "prefill": [
+          303.6,
+          285.37,
+          278.17,
+          272.22,
+          273.92
+        ],
+        "decode": [
+          43.81,
+          43.78,
+          43.8,
+          43.58,
+          43.22
+        ],
+        "decode_tokens": [
+          64,
+          64,
+          64,
+          64,
+          64
+        ]
+      },
+      "baseline": {
+        "prefill": [
+          280.55,
+          266.81,
+          257.71,
+          242.97,
+          260.3
+        ],
+        "decode": [
+          43.81,
+          42.94,
+          43.63,
+          43.3,
+          43.78
+        ],
+        "decode_tokens": [
+          64,
+          64,
+          64,
+          64,
+          64
+        ]
+      }
+    },
+    "12": {
+      "asm": {
+        "prefill": [
+          303.3,
+          302.63,
+          300.74,
+          304.52,
+          304.9
+        ],
+        "decode": [
+          41.7,
+          40.97,
+          42.03,
+          41.71,
+          41.91
+        ],
+        "decode_tokens": [
+          64,
+          64,
+          64,
+          64,
+          64
+        ]
+      },
+      "baseline": {
+        "prefill": [
+          254.47,
+          256.65,
+          257.37,
+          256.44,
+          259.15
+        ],
+        "decode": [
+          41.41,
+          41.13,
+          41.24,
+          40.7,
+          41.19
+        ],
+        "decode_tokens": [
+          64,
+          64,
+          64,
+          64,
+          64
+        ]
+      }
+    }
+  }
+}

@@ -1,8 +1,8 @@
-# Phase 1: Qwen3-0.6B Inference in a 33 KB Pure x86-64 ELF
+# Phase 1: Qwen3-0.6B Inference in a 36 KB Pure x86-64 ELF
 
 A complete inference engine for **Qwen/Qwen3-0.6B** written in **100% pure x86-64 NASM assembly** for Linux.
 
-- **33,248 bytes** stripped static ELF executable (`FAST_Q8=1`, default: `.text` = 22,127 B, `.rodata` = 10,525 B, `.bss` = 631,872 B) or **26,680 bytes** (`FAST_Q8=0`, legacy FP32-activation mode).
+- **36,000 bytes** stripped static ELF executable (`FAST_Q8=1`, default) or **27,032 bytes** (`FAST_Q8=0`, legacy FP32-activation mode).
 - **Zero runtime dependencies:** no `gcc`, no `libc`, no `libm`, no dynamic linker, no `.so` files.
 - **Full Qwen3 architecture:** GQA (`16Q / 8KV`, `head_dim = 128`), per-head QK-Norm (`RMSNorm` on Q and K before RoPE), split-half NeoX RoPE (`rope_theta = 1e6`), SwiGLU MLP, tied embeddings / LM head, persistent multi-turn KV-cache (`--chat`), greedy and temperature/top-p sampling.
 - **Built-in BPE tokenizer in assembly:** Fibonacci-hashed open-addressing merge table (`524,288` slots, 100% token-exact match with HuggingFace `AutoTokenizer`), UTF-8 prompt encoding (English, Cyrillic, code, numbers), Qwen3 chat template (default no-think and `--think` reasoning mode), and raw `write()` streaming to stdout.
@@ -78,7 +78,7 @@ python3 scripts/export_weights.py   --model-dir models/qwen3-0.6b-bf16   --out m
 From the repository root, choose the compile-time `FAST_Q8` mode (`FAST_Q8=1` is the default):
 
 ```bash
-# Default fast path: INT8xINT8 AVX2+F16C matmul + parallel GQA attention + contiguous KV-cache (33,248 B)
+# Default fast path: INT8xINT8 AVX2+F16C matmul + parallel GQA attention + contiguous KV-cache (36,000 B)
 make inference test-math FAST_Q8=1
 make check
 
@@ -162,7 +162,7 @@ Reported in #66 on a Xeon Gold 5418Y (single-DIMM, memory-bandwidth bound): huge
 | `--topp <float>` | `0.95` | Nucleus (top-p) sampling threshold |
 | `--seed <uint>` | `42` | PRNG seed for sampling |
 | `--dump-logits <path>` | none | Dump final prefill logits (`[vocab_size]` FP32) to file |
-| `--no-batch` | off | Prefill token by token instead of batched prefill (chunks of 32 tokens, bit-identical logits) |
+| `--no-batch` | off | Prefill token by token instead of the default batched path. The default parallelizes quantization, RMSNorm, SiLU, residuals, attention preparation and GQA head jobs, with logits bit-identical to `--no-batch`. |
 | `--print-tokens` | off | Print `PROMPT_TOKENS:` and `GEN_TOKENS:` CSV lines to stderr |
 | `--pretok` | off | Cut the prompt into the pieces of the Qwen tokenizer's regex pre-tokenizer before BPE (`shared/pretok.asm`), so no merge crosses a piece and code, indentation, digits and contractions get the ids `AutoTokenizer` gives them. Off by default because it changes the token ids of such prompts; without it the tokenizer is unchanged. Linux engine only (not in the bare-metal OS); no NFC normalization. `make pretok-check` compares both modes with Hugging Face `tokenizers` |
 | `-h`, `--help` | - | Print usage and exit |
@@ -239,7 +239,7 @@ Head-to-head decode comparison on **AMD EPYC 7642** (47C online, 256 MiB L3, DDR
 | 32 | 96.63 tok/s | 103.82 ± 0.64 tok/s | **122.51 tok/s** | **1.27x** | **1.18x (+18.0%)** | Exact (64/64) |
 | **40** | **98.50 tok/s** | **105.08 ± 0.08 tok/s** | **125.86 tok/s** *(peak 126.81)* | **1.28x** | **1.20x (+19.8%)** | **Exact (64/64)** |
 
-*(Prefill note: `llama-bench` `pp34` uses batched GEMM (`56..1113 tok/s`), while `asm-llm` runs token-by-token GEMV (`26.7..160.8 tok/s` prefill at `1..40T`).)*
+*(Prefill note: this historical decode table predates the parallel batched-prefill stages. See [`benchmarks/2026-12-02-parallel-prefill-stages.md`](../benchmarks/2026-12-02-parallel-prefill-stages.md).)*
 
 ---
 
