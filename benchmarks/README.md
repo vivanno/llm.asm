@@ -24,8 +24,8 @@ reference for the headline result.
 - `2026-12-01-qwen3-prefill-12t.json`: dedicated 9-repetition 12T run.
 - `2026-12-02-qwen3-decode-ab.json`: dedicated 9-repetition decode A/B,
   final ASM versus the pre-optimization ASM at 6T and 12T.
-- `2026-12-02-open-pr-ab.md`: review and A/B results for open PRs #80, #63,
-  #64 and #22.
+- `2026-12-02-open-pr-ab.md`: review and A/B results for open PRs #80, #63
+  and #22.
 
 Decode A/B medians:
 
@@ -87,7 +87,6 @@ Launch the tested configuration with:
 ## Related analysis
 
 - [Open PR A/B analysis](2026-12-02-open-pr-ab.md) — #80 and #63 rejected;
-  Q4_0/Q4_K (#64) evaluated but not adopted. The supported path remains
-  Q8_0 for both prefill and decode.
+  Q8_0 remains the supported path for both prefill and decode.
 - [Phase 1 batched prefill documentation](../01-qwen3-inference/README.md#batched-prefill)
 - [Phase 2 bare-metal launcher documentation](../02-baremetal-os/README.md#option-a0-local-one-command-launcher-no-root)
