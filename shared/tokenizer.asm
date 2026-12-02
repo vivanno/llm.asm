@@ -19,12 +19,66 @@ section .text
 global tok_encode_bpe
 global tok_build_chat_prompt
 global tok_write_stdout
+%ifndef BARE_METAL
+global g_tok_pretok
+extern pretok_next
+%endif
 
 ; ----------------------------------------------------------------------------
 ; uint64 tok_encode_bpe(const uint8 *text, uint64 len, uint32 *out_toks, uint64 max_toks)
 ; rdi = text, rsi = len, rdx = out_toks, rcx = max_toks -> rax = n_tokens
+; Default: the whole text is one piece. With --pretok (g_tok_pretok != 0) the
+; text is first cut into the pieces of the reference tokenizer's regex
+; pre-tokenizer (pretok.asm) and each piece is encoded by itself, so merges do
+; not cross a piece. The bare-metal kernel has no pre-tokenizer.
 ; ----------------------------------------------------------------------------
 tok_encode_bpe:
+%ifndef BARE_METAL
+    cmp     qword [rel g_tok_pretok], 0
+    je      tok_bpe_piece
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    mov     rbx, rdi                    ; text
+    mov     rbp, rsi                    ; bytes left
+    mov     r12, rdx                    ; out_toks
+    mov     r13, rcx                    ; max_toks
+    xor     r14d, r14d                  ; tokens so far
+.pt_lp:
+    test    rbp, rbp
+    jz      .pt_done
+    cmp     r14, r13
+    jae     .pt_done
+    mov     rdi, rbx
+    mov     rsi, rbp
+    call    pretok_next
+    mov     r15, rax                    ; bytes of the piece
+    mov     rdi, rbx
+    mov     rsi, r15
+    lea     rdx, [r12 + r14*4]
+    mov     rcx, r13
+    sub     rcx, r14
+    call    tok_bpe_piece
+    add     r14, rax
+    add     rbx, r15
+    sub     rbp, r15
+    jmp     .pt_lp
+.pt_done:
+    mov     rax, r14
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+%endif
+
+; Byte-level BPE of one piece: same arguments and result as tok_encode_bpe.
+tok_bpe_piece:
     push    rbx
     push    rbp
     push    r12
@@ -174,10 +228,23 @@ tok_build_chat_prompt:
     jmp     .done
 
 .chat_mode:
+%ifdef QWEN35
+    ; Template ids come from g_ctx (header-driven; Qwen3 legacy ids when the header fields are 0)
+    lea     r15, [rel g_ctx]            ; raw_mode no longer needed
+%endif
     ; Prefix: <|im_start|> user \n  (3 tokens)
+%ifdef QWEN35
+    mov     edx, [r15 + CTX_TOK_IM_START]
+    mov     [r13 + 0], edx
+    mov     edx, [r15 + CTX_TOK_USER]
+    mov     [r13 + 4], edx
+    mov     edx, [r15 + CTX_TOK_NL]
+    mov     [r13 + 8], edx
+%else
     mov     dword [r13 + 0], TOK_IM_START
     mov     dword [r13 + 4], TOK_USER
     mov     dword [r13 + 8], TOK_NL
+%endif
 
     ; Encode user message into out_toks + 3
     mov     rdi, r12
@@ -188,21 +255,62 @@ tok_build_chat_prompt:
     lea     rcx, [rax + 3]              ; current count
 
     ; Suffix: <|im_end|> \n <|im_start|> assistant \n (5 tokens)
+%ifdef QWEN35
+    mov     edx, [r15 + CTX_TOK_IM_END]
+    mov     [r13 + rcx*4 + 0], edx
+    mov     edx, [r15 + CTX_TOK_NL]
+    mov     [r13 + rcx*4 + 4], edx
+    mov     edx, [r15 + CTX_TOK_IM_START]
+    mov     [r13 + rcx*4 + 8], edx
+    mov     edx, [r15 + CTX_TOK_ASSISTANT]
+    mov     [r13 + rcx*4 + 12], edx
+    mov     edx, [r15 + CTX_TOK_NL]
+    mov     [r13 + rcx*4 + 16], edx
+%else
     mov     dword [r13 + rcx*4 + 0],  TOK_IM_END
     mov     dword [r13 + rcx*4 + 4],  TOK_NL
     mov     dword [r13 + rcx*4 + 8],  TOK_IM_START
     mov     dword [r13 + rcx*4 + 12], TOK_ASSISTANT
     mov     dword [r13 + rcx*4 + 16], TOK_NL
+%endif
     add     rcx, 5
 
+%ifdef QWEN35
+    ; think_mode == 0: empty think block <think>\n\n</think>\n\n (4 tokens), both families.
+    ; think_mode == 1: Qwen3.5 appends "<think>\n" (2 tokens); Qwen3 appends nothing.
+%else
     ; If think_mode == 0, append empty think block: <think>\n\n</think>\n\n (4 tokens)
+%endif
     test    rbx, rbx
+%ifdef QWEN35
+    jnz     .think_on
+    mov     edx, [r15 + CTX_TOK_THINK_START]
+    mov     [r13 + rcx*4 + 0], edx
+    mov     edx, [r15 + CTX_TOK_NL2]
+    mov     [r13 + rcx*4 + 4], edx
+    mov     edx, [r15 + CTX_TOK_THINK_END]
+    mov     [r13 + rcx*4 + 8], edx
+    mov     edx, [r15 + CTX_TOK_NL2]
+    mov     [r13 + rcx*4 + 12], edx
+%else
     jnz     .ret_cnt
     mov     dword [r13 + rcx*4 + 0],  TOK_THINK_START
     mov     dword [r13 + rcx*4 + 4],  TOK_NL2
     mov     dword [r13 + rcx*4 + 8],  TOK_THINK_END
     mov     dword [r13 + rcx*4 + 12], TOK_NL2
+%endif
     add     rcx, 4
+%ifdef QWEN35
+    jmp     .ret_cnt
+.think_on:
+    cmp     qword [r15 + CTX_TPL_THINK_NL], 0
+    je      .ret_cnt
+    mov     edx, [r15 + CTX_TOK_THINK_START]
+    mov     [r13 + rcx*4 + 0], edx
+    mov     edx, [r15 + CTX_TOK_NL]
+    mov     [r13 + rcx*4 + 4], edx
+    add     rcx, 2
+%endif
 
 .ret_cnt:
     mov     rax, rcx
@@ -234,3 +342,9 @@ tok_write_stdout:
     jmp     sys_write_all               ; tail call!
 .ret:
     ret
+
+%ifndef BARE_METAL
+section .bss
+alignb 8
+g_tok_pretok:   resq 1                  ; 1 = --pretok (default 0)
+%endif

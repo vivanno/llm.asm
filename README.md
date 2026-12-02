@@ -145,6 +145,9 @@ make all   # Builds Phase 1 (asm-llm, test_math), Phase 2 (asm-llm-os.elf), Phas
 **Built on `llm.asm`:**
 - [`ringzero`](https://github.com/tcsenpai/ringzero) - Rust `no_std` Limine OS running the `llm.asm` engine in ring 0.
 - [`jpr5/llm.asm`](https://github.com/jpr5/llm.asm) - AArch64 Linux port of Phase 01 in pure A64 assembly (AWS Graviton, Apple silicon), byte-identical to the x86 engine in its exact mode, plus an HTTP front end and amd64/arm64 container images.
+- [`sapotero/llm.asm-macos`](https://github.com/sapotero/llm.asm-macos) - native macOS (Apple silicon) port of Phase 01 in AArch64 assembly.
+- [`sidx04/llm.asm` (`riscv` branch)](https://github.com/sidx04/llm.asm/tree/riscv) - RISC-V (RV64GC, LP64D) Linux port of Phase 01 in pure riscv64 assembly, built on the AArch64 port above.
+- [`pochi111222/llm.asm-extended`](https://github.com/pochi111222/llm.asm-extended) - UEFI-native bare-metal OS based on `llm.asm`, with 64-bit memory management above 4 GiB and 1-4 core inference.
 
 Building an external port, language binding, or downstream OS on `llm.asm`? Host it in your own repository and open an issue or PR with a link so we can list it here.
 

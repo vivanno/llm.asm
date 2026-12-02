@@ -1,5 +1,5 @@
 ; ============================================================================
-; os/kernel.asm — asm-llm OS v2.0 Bare-Metal Kernel, Boot Banner & REPL
+; os/kernel.asm â€” asm-llm OS v2.0 Bare-Metal Kernel, Boot Banner & REPL
 ;
 ; Boots directly on x86-64 hardware / QEMU KVM via Multiboot 1 (no OS, no libc):
 ;   - Initializes COM1 Serial + 80x25 Color VGA + PIT/RDTSC Timer + SMP APIC
@@ -15,11 +15,15 @@ default rel
 %include "constants.inc"
 %include "os_constants.inc"
 %include "isa.inc"
+%include "uefi_handoff.inc"
 
 extern g_ctx
 extern g_mb_magic
 extern g_mb_info
 extern g_has_avx2_fma
+extern g_boot_path
+extern g_uefi_model_base
+extern g_uefi_model_size
 extern g_tsc_mhz
 extern g_total_ram_mb
 extern g_arena_used_mb
@@ -41,10 +45,20 @@ extern machine_reboot
 extern check_reboot_key
 
 extern mem_init
+extern g_heap_base
+extern g_heap_end
+extern highmem_test
+extern sys_mmap_anon
+extern highmem_alloc_test
 extern smp_init
 extern tp_shutdown
 extern model_init
+%ifdef QWEN35
+extern g_model_err
+%endif
 extern transformer_forward
+extern cs_note_turn
+extern cs_shift
 extern tok_build_chat_prompt
 extern tok_write_stdout
 extern argmax_f32
@@ -109,9 +123,14 @@ kernel_main:
     mov     qword [rel opt_req_threads], 0 ; 0 = all online SMP cores
     mov     dword [rel opt_think], 0
     mov     dword [rel opt_raw], 0
+    mov     qword [rel opt_shift], 0
     mov     dword [rel opt_single_turn], 0
     mov     dword [rel opt_shutdown], 0
     mov     dword [rel opt_print_toks], 0
+%ifdef QWEN35
+    mov     dword [rel opt_taps], 0
+    mov     dword [rel opt_logits], 0
+%endif
     mov     qword [rel g_chat_pos], 0
     mov     dword [rel opt_temp], 0     ; 0.0f = greedy argmax
     mov     eax, 0x3F733333             ; 0.95f
@@ -141,6 +160,19 @@ kernel_main:
     call    parse_cmdline
 .no_cmdline:
 
+    ; Locate .asmbin: UEFI handoff (full 64-bit base/size, may be > 4 GiB)
+    ; or the Multiboot 1 module (32-bit mod_start/mod_end, legacy fallback)
+    cmp     dword [rel g_boot_path], BOOT_PATH_UEFI
+    jne     .mb1_module
+    mov     r13, [rel g_uefi_model_base] ; r13 = model base
+    mov     r14, [rel g_uefi_model_size]
+    test    r14, r14
+    jz      .err_no_module
+    add     r14, r13                    ; r14 = model end
+    jc      .err_no_module
+    jmp     .have_module
+
+.mb1_module:
     ; Locate .asmbin Multiboot module (flags bit 3 = 0x08, mods_count >= 1)
     mov     eax, [r12 + MBI_FLAGS]
     test    eax, 0x08
@@ -152,6 +184,7 @@ kernel_main:
     mov     eax, [r12 + MBI_MODS_ADDR]  ; ptr to first mb_module_t
     mov     r13d, [rax + MB_MOD_START]  ; r13 = mod_start
     mov     r14d, [rax + MB_MOD_END]    ; r14 = mod_end
+.have_module:
     cmp     r14, r13
     jbe     .err_no_module
     mov     [rel g_mod_start], r13
@@ -172,6 +205,82 @@ kernel_main:
     test    rax, rax
     js      .err_oom
 
+    ; High-memory diagnostics: UEFI boots only (the path that places the model
+    ; and heap above 4 GiB). Multiboot boots go straight on to SMP + model.
+    cmp     dword [rel g_boot_path], BOOT_PATH_UEFI
+    jne     .alloc_test_done
+
+    ; Diagnostic: display allocator-selected heap boundaries
+    mov     edi, 1
+    lea     rsi, [rel msg_heap_base]
+    call    write_cstr
+    mov     rdi, [rel g_heap_base]
+    call    write_hex64_raw
+
+    mov     edi, 1
+    lea     rsi, [rel msg_heap_end]
+    call    write_cstr
+    mov     rdi, [rel g_heap_end]
+    call    write_hex64_raw
+
+    mov     edi, 1
+    lea     rsi, [rel msg_nl]
+    call    write_cstr
+
+    ; 3.5 / 3.6 write to RAM and take heap: only with selftest=1 on the cmdline
+    cmp     dword [rel opt_selftest], 0
+    je      .alloc_test_done
+
+    ; 3.5 Verify read/write access to RAM above 4 GiB (outside the model)
+    mov     rdi, r12
+    mov     rsi, r13                    ; mod_start
+    mov     rdx, r14                    ; mod_end
+    call    highmem_test
+    test    rax, rax
+    js      .highmem_failed
+
+    push    rdx                         ; Preserve tested address
+    mov     edi, 1
+    lea     rsi, [rel msg_highmem_pass]
+    call    write_cstr
+    pop     rdi
+    call    write_hex64_raw
+    mov     edi, 1
+    lea     rsi, [rel msg_nl]
+    call    write_cstr
+    jmp     .highmem_done
+
+.highmem_failed:
+    mov     edi, 1
+    lea     rsi, [rel msg_highmem_fail]
+    call    write_cstr
+
+.highmem_done:
+
+    ; 3.6 Test real heap allocation above 4 GiB
+    call    highmem_alloc_test
+    test    rax, rax
+    js      .alloc_test_failed
+
+    push    rdx
+    mov     edi, 1
+    lea     rsi, [rel msg_alloc_test_pass]
+    call    write_cstr
+    pop     rdi
+    call    write_hex64_raw
+
+    mov     edi, 1
+    lea     rsi, [rel msg_nl]
+    call    write_cstr
+    jmp     .alloc_test_done
+
+.alloc_test_failed:
+    mov     edi, 1
+    lea     rsi, [rel msg_alloc_test_fail]
+    call    write_cstr
+
+.alloc_test_done:
+
     ; 4. Boot all SMP AP cores via Local APIC INIT-SIPI-SIPI + 16-bit trampoline
     mov     rdi, [rel opt_req_threads]
     call    smp_init
@@ -184,6 +293,13 @@ kernel_main:
     call    model_init
     test    rax, rax
     js      .err_model
+%ifdef QWEN35
+    cmp     dword [rel opt_taps], 0
+    je      .no_taps
+    lea     rax, [rel tap_emit]
+    mov     [rel g_ctx + CTX_TAP_FN], rax
+.no_taps:
+%endif
 
     ; Capture boot-ready timestamp (from _start to model+SMP ready)
     call    timer_ns
@@ -296,14 +412,14 @@ kernel_main:
     test    eax, eax
     jnz     .do_halt
 
-    ; /reboot — hard reset (KBC -> 0xCF9 -> triple fault)
+    ; /reboot â€” hard reset (KBC -> 0xCF9 -> triple fault)
     mov     rdi, r12
     lea     rsi, [rel cmd_reboot]
     call    str_eq
     test    eax, eax
     jnz     .do_reboot
 
-    ; /clear, /new, /reset — reset multi-turn KV-cache history
+    ; /clear, /new, /reset â€” reset multi-turn KV-cache history
     mov     rdi, r12
     lea     rsi, [rel cmd_clear]
     call    str_eq
@@ -390,11 +506,42 @@ kernel_main:
     lea     rsi, [rel cmd_help]
     call    str_eq
     test    eax, eax
-    jz      .chk_more
+    jz      .chk_status
     mov     dil, VGA_ATTR_GREY
     call    vga_set_color
     mov     edi, 1
     lea     rsi, [rel msg_repl_help]
+    call    write_cstr
+    jmp     .repl_loop
+
+    ; Read-only readiness query for COM1 clients. This dispatch is reachable
+    ; only after model_init has succeeded and the guest is accepting commands.
+.chk_status:
+    mov     rdi, r12
+    lea     rsi, [rel cmd_status]
+    call    str_eq
+    test    eax, eax
+    jz      .chk_more
+    mov     edi, 1
+    lea     rsi, [rel msg_status]
+    call    write_cstr
+    mov     edi, 1
+    mov     rsi, [rel g_active_cores]
+    call    write_u64
+    mov     edi, 1
+    lea     rsi, [rel msg_used]
+    call    write_cstr
+    mov     edi, 1
+    mov     rsi, [rel g_chat_pos]
+    call    write_u64
+    mov     edi, 1
+    lea     rsi, [rel msg_capacity]
+    call    write_cstr
+    mov     edi, 1
+    mov     rsi, [rel g_ctx + CTX_MAX_SEQ]
+    call    write_u64
+    mov     edi, 1
+    lea     rsi, [rel msg_status_end]
     call    write_cstr
     jmp     .repl_loop
 
@@ -468,6 +615,11 @@ kernel_main:
     jmp     .fatal
 .err_model:
     lea     rdi, [rel msg_err_model]
+%ifdef QWEN35
+    cmp     rax, -5                     ; unsupported or damaged model: model_check's own line
+    jne     .fatal
+    mov     rdi, [rel g_model_err]
+%endif
 .fatal:
     push    rdi
     mov     dil, VGA_ATTR_RED
@@ -565,6 +717,38 @@ run_inference:
     lea     rcx, [rax + r12 + 64]
     cmp     rcx, [rbp + CTX_MAX_SEQ]
     jb      .ctx_room_ok
+    cmp     qword [rel opt_shift], 0
+    je      .ctx_reset
+    cmp     dword [rel opt_raw], 0      ; raw mode has no turns
+    jne     .ctx_reset
+    mov     rdi, rax                    ; chat_pos
+    mov     rsi, r12                    ; tokens of the new prompt
+    mov     rdx, [rel opt_shift]
+    call    cs_shift                    ; drop the oldest turns instead of everything
+    test    rax, rax
+    jz      .ctx_reset
+    mov     [rel g_chat_pos], rax
+    mov     r13, rax
+    mov     r14, rdx
+    mov     dil, VGA_ATTR_YELLOW
+    call    vga_set_color
+    mov     edi, 1
+    lea     rsi, [rel msg_shift1]
+    call    write_cstr
+    mov     edi, 1
+    mov     rsi, r14
+    call    write_u64
+    mov     edi, 1
+    lea     rsi, [rel msg_shift2]
+    call    write_cstr
+    mov     edi, 1
+    mov     rsi, r13
+    call    write_u64
+    mov     edi, 1
+    lea     rsi, [rel msg_shift3]
+    call    write_cstr
+    jmp     .ctx_room_ok
+.ctx_reset:
     mov     qword [rel g_chat_pos], 0
     mov     dil, VGA_ATTR_YELLOW
     call    vga_set_color
@@ -577,6 +761,11 @@ run_inference:
     jbe     .prompt_len_ok
     mov     r12, rax
 .prompt_len_ok:
+    cmp     dword [rel opt_single_turn], 0
+    jne     .turn_noted
+    mov     rdi, [rel g_chat_pos]
+    call    cs_note_turn                ; for ctx_shift
+.turn_noted:
 
     ; Optional PROMPT_TOKENS output for automated exact verification
     cmp     dword [rel opt_print_toks], 0
@@ -705,12 +894,20 @@ run_inference:
     lea     rax, [r13 + 2]
     cmp     rax, [rbp + CTX_MAX_SEQ]
     jae     .save_chat_pos
+%ifdef QWEN35
+    mov     edi, [rbp + CTX_TOK_IM_END]
+%else
     mov     edi, TOK_IM_END
+%endif
     mov     rsi, r13
     xor     edx, edx
     call    transformer_forward
     inc     r13
+%ifdef QWEN35
+    mov     edi, [rbp + CTX_TOK_NL]
+%else
     mov     edi, TOK_NL
+%endif
     mov     rsi, r13
     xor     edx, edx
     call    transformer_forward
@@ -869,21 +1066,122 @@ run_inference:
 ; uint64 pick_next_token(void) -> rax
 ; ----------------------------------------------------------------------------
 pick_next_token:
+%ifdef QWEN35
+    cmp     dword [rel opt_logits], 0
+    je      .no_dbg
+    call    dbg_logits
+.no_dbg:
+%endif
     lea     rax, [rel g_ctx]
     vmovss  xmm0, [rel opt_temp]
     vxorps  xmm1, xmm1, xmm1
     vucomiss xmm0, xmm1
     ja      .sample
     mov     rdi, [rax + CTX_BUF_LOGITS]
+%ifdef QWEN35
+    mov     rsi, [rax + CTX_SAMPLE_N]
+%else
     mov     rsi, [rax + CTX_VOCAB_SIZE]
+%endif
     jmp     argmax_f32
 .sample:
     mov     rdi, [rax + CTX_BUF_LOGITS]
     mov     rsi, [rax + CTX_BUF_PROBS]
+%ifdef QWEN35
+    mov     rdx, [rax + CTX_SAMPLE_N]
+%else
     mov     rdx, [rax + CTX_VOCAB_SIZE]
+%endif
     vmovss  xmm1, [rel opt_topp]
     lea     rcx, [rel opt_rng]
     jmp     sample_top_p
+
+%ifdef QWEN35
+; ----------------------------------------------------------------------------
+; void dbg_logits(void)   (cmdline logits=1) -- one line per sampled token:
+;   LG id:hex32 x5   = the top-5 logits (descending, first index wins ties) of CTX_BUF_LOGITS[0..CTX_SAMPLE_N)
+; hex32 = raw f32 bits. Pure debug; never taken unless logits=1.
+; ----------------------------------------------------------------------------
+dbg_logits:
+    push    rbp
+    mov     rbp, rsp
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    push    rdi
+    push    rsi
+    sub     rsp, 56
+    and     rsp, -16                    ; [rsp]=vals[5] f32, [rsp+32]=ids[5] u32
+    lea     rax, [rel g_ctx]
+    mov     r12, [rax + CTX_BUF_LOGITS]
+    mov     r13, [rax + CTX_SAMPLE_N]
+    mov     eax, 0xFF800000             ; -inf
+    xor     ebx, ebx
+.init:
+    mov     [rsp + rbx*4], eax
+    mov     dword [rsp + 32 + rbx*4], 0
+    inc     ebx
+    cmp     ebx, 5
+    jb      .init
+    xor     ebx, ebx
+.scan:
+    cmp     rbx, r13
+    jae     .print
+    vmovss  xmm0, [r12 + rbx*4]
+    vucomiss xmm0, [rsp + 16]
+    jbe     .next                       ; not > 5th best
+    mov     ecx, 4
+.shift:
+    test    ecx, ecx
+    jz      .put
+    vmovss  xmm1, [rsp + rcx*4 - 4]
+    vucomiss xmm0, xmm1
+    jbe     .put
+    vmovss  [rsp + rcx*4], xmm1
+    mov     eax, [rsp + 32 + rcx*4 - 4]
+    mov     [rsp + 32 + rcx*4], eax
+    dec     ecx
+    jmp     .shift
+.put:
+    vmovss  [rsp + rcx*4], xmm0
+    mov     [rsp + 32 + rcx*4], ebx
+.next:
+    inc     rbx
+    jmp     .scan
+.print:
+    mov     edi, 1
+    lea     rsi, [rel lg_pre]
+    call    write_cstr
+    xor     r14d, r14d
+.pr:
+    mov     edi, 1
+    lea     rsi, [rel lg_sp]
+    call    write_cstr
+    mov     edi, 1
+    mov     esi, [rsp + 32 + r14*4]
+    call    write_u64
+    mov     edi, 1
+    lea     rsi, [rel lg_col]
+    call    write_cstr
+    mov     edi, [rsp + r14*4]
+    call    write_hex64_raw
+    inc     r14d
+    cmp     r14d, 5
+    jb      .pr
+    mov     edi, 1
+    lea     rsi, [rel msg_nl]
+    call    write_cstr
+    lea     rsp, [rbp - 48]
+    pop     rsi
+    pop     rdi
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    pop     rbp
+    ret
+%endif
 
 ; ----------------------------------------------------------------------------
 ; void write_tok_csv(const uint32 *toks in rdi, uint64 count in rsi)
@@ -911,11 +1209,135 @@ write_tok_csv:
     inc     rbx
     jmp     .lp
 .done:
+%ifdef QWEN35
     mov     edi, 1
     lea     rsi, [rel msg_nl]
     call    write_cstr
     pop     r13
     pop     r12
+    pop     rbx
+    ret
+
+; ----------------------------------------------------------------------------
+; void tap_emit(int64 layer /*rdi: -1 embed, -2 final norm*/, u64 pos /*rsi*/, const float *vec /*rdx*/,
+;               u64 n /*rcx*/, u64 token /*r8*/)        (installed in g_ctx.tap_fn by taps=1)
+; One line per call:  TAP l=<E|F|n> p=<pos> t=<token> sum=<hex f64 bits> abs=<..> sq=<..> f8=<8 hex f32 bits, comma sep>
+; sum / sum|x| / sum x^2 accumulated in f64 in index order (same definition as the numpy reference).
+; ----------------------------------------------------------------------------
+tap_emit:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15                         ; 6 pushes + ret = 56 -> sub 40 gives 16B alignment
+    sub     rsp, 40
+    mov     r12, rdi
+    mov     r13, rsi
+    mov     r14, rdx
+    mov     r15, rcx
+    mov     rbp, r8
+    vxorpd  xmm4, xmm4, xmm4
+    vxorpd  xmm5, xmm5, xmm5
+    vxorpd  xmm6, xmm6, xmm6
+    xor     ebx, ebx
+.sum_lp:
+    cmp     rbx, r15
+    jae     .sum_done
+    vmovss  xmm0, [r14 + rbx*4]
+    vcvtss2sd xmm0, xmm0, xmm0
+    vaddsd  xmm4, xmm4, xmm0
+    vandpd  xmm1, xmm0, [rel d_absmask]
+    vaddsd  xmm5, xmm5, xmm1
+    vmulsd  xmm1, xmm0, xmm0
+    vaddsd  xmm6, xmm6, xmm1
+    inc     rbx
+    jmp     .sum_lp
+.sum_done:
+    vmovsd  [rsp + 0], xmm4
+    vmovsd  [rsp + 8], xmm5
+    vmovsd  [rsp + 16], xmm6
+
+    mov     edi, 1
+    lea     rsi, [rel tap_l]
+    call    write_cstr
+    cmp     r12, -1
+    jne     .not_e
+    lea     rsi, [rel tap_E]
+    jmp     .l_str
+.not_e:
+    cmp     r12, -2
+    jne     .l_num
+    lea     rsi, [rel tap_F]
+.l_str:
+    mov     edi, 1
+    call    write_cstr
+    jmp     .l_done
+.l_num:
+    mov     edi, 1
+    mov     rsi, r12
+    call    write_u64
+.l_done:
+    mov     edi, 1
+    lea     rsi, [rel tap_p]
+    call    write_cstr
+    mov     edi, 1
+    mov     rsi, r13
+    call    write_u64
+    mov     edi, 1
+    lea     rsi, [rel tap_t]
+    call    write_cstr
+%endif
+    mov     edi, 1
+%ifdef QWEN35
+    mov     rsi, rbp
+    call    write_u64
+    mov     edi, 1
+    lea     rsi, [rel tap_sum]
+    call    write_cstr
+    mov     rdi, [rsp + 0]
+    call    write_hex64_raw
+    mov     edi, 1
+    lea     rsi, [rel tap_abs]
+    call    write_cstr
+    mov     rdi, [rsp + 8]
+    call    write_hex64_raw
+    mov     edi, 1
+    lea     rsi, [rel tap_sq]
+    call    write_cstr
+    mov     rdi, [rsp + 16]
+    call    write_hex64_raw
+    mov     edi, 1
+    lea     rsi, [rel tap_f8]
+    call    write_cstr
+    xor     ebx, ebx
+.f8_lp:
+    test    rbx, rbx
+    jz      .f8_num
+    mov     edi, 1
+    lea     rsi, [rel msg_comma]
+    mov     edx, 1
+    call    sys_write_all
+.f8_num:
+    mov     edi, [r14 + rbx*4]
+    call    write_hex64_raw
+    inc     rbx
+    cmp     rbx, 8
+    jb      .f8_lp
+    mov     edi, 1
+%endif
+    lea     rsi, [rel msg_nl]
+    call    write_cstr
+%ifdef QWEN35
+    add     rsp, 40
+    pop     r15
+    pop     r14
+%endif
+    pop     r13
+    pop     r12
+%ifdef QWEN35
+    pop     rbp
+%endif
     pop     rbx
     ret
 
@@ -1083,7 +1505,7 @@ print_boot_banner:
     ret
 
 ; ----------------------------------------------------------------------------
-; print_model_name — emit "Qwen3-<size>B" from the loaded .asmbin header.
+; print_model_name â€” emit "Qwen3-<size>B" from the loaded .asmbin header.
 ; .asmbin has no GGUF general.name / general.size_label, so the size label is
 ; computed from vocab, dim, n_layers, head/KV dims and the Q8_0 Qwen3 layout
 ; (tied embeddings, QK-Norm, SwiGLU) and rounded to tenths of a billion.
@@ -1094,6 +1516,15 @@ print_model_name:
     sub     rsp, 8                      ; 16-byte align + 3-byte print buf
 
     lea     rbx, [rel g_ctx]
+%ifdef QWEN35
+    cmp     qword [rbx + CTX_TPL_THINK_NL], 0
+    je      .not_q35
+    mov     edi, 1
+    lea     rsi, [rel ban_qwen35]
+    call    write_cstr
+    jmp     .done_name
+.not_q35:
+%endif
 
     ; P_emb = vocab * dim (tied: no separate LM head)
     mov     rax, [rbx + CTX_VOCAB_SIZE]
@@ -1163,7 +1594,7 @@ print_model_name:
     mov     edi, 1
     mov     rsi, rsp
     call    write_cstr
-
+.done_name:
     add     rsp, 8
     pop     r12
     pop     rbx
@@ -1251,7 +1682,12 @@ read_cpu_brand:
 ; Supports:
 ;   prompt="text with spaces" (or prompt='...' or prompt=singleword)
 ;   max_tokens=N, ctx=N, threads=N, think=0|1, raw=0|1, shutdown=0|1,
-;   print_tokens=0|1, temp=F, topp=F, seed=N
+%ifdef QWEN35
+;   print_tokens=0|1, taps=0|1, logits=0|1 (qwen35 only: top-5 logits per sampled token, see dbg_logits), temp=F, topp=F, seed=N
+%else
+;   ctx_shift=0..90, print_tokens=0|1, temp=F, topp=F, seed=N, single_turn=0|1,
+;   selftest=0|1 (UEFI boots: RAM / heap tests above 4 GiB)
+%endif
 ; ============================================================================
 parse_cmdline:
     push    rbx
@@ -1405,10 +1841,25 @@ parse_cmdline:
     lea     rsi, [rel key_think]
     call    str_eq
     test    eax, eax
-    jz      .chk_raw
+    jz      .chk_shift
     lea     rdi, [rel cmd_val_buf]
     call    parse_u64
     mov     [rel opt_think], eax
+    jmp     .tok_lp
+
+.chk_shift:
+    lea     rdi, [rel cmd_key_buf]
+    lea     rsi, [rel key_shift]
+    call    str_eq
+    test    eax, eax
+    jz      .chk_raw
+    lea     rdi, [rel cmd_val_buf]
+    call    parse_u64
+    cmp     rax, 90
+    jbe     .shift_ok
+    mov     eax, 90                     ; keep at most 90 percent
+.shift_ok:
+    mov     [rel opt_shift], rax
     jmp     .tok_lp
 
 .chk_raw:
@@ -1438,12 +1889,40 @@ parse_cmdline:
     lea     rsi, [rel key_print_tokens]
     call    str_eq
     test    eax, eax
+%ifdef QWEN35
+    jz      .chk_taps
+%else
     jz      .chk_temp
+%endif
     lea     rdi, [rel cmd_val_buf]
     call    parse_u64
     mov     [rel opt_print_toks], eax
     jmp     .tok_lp
 
+%ifdef QWEN35
+.chk_taps:
+    lea     rdi, [rel cmd_key_buf]
+    lea     rsi, [rel key_taps]
+    call    str_eq
+    test    eax, eax
+    jz      .chk_logits
+    lea     rdi, [rel cmd_val_buf]
+    call    parse_u64
+    mov     [rel opt_taps], eax
+    jmp     .tok_lp
+
+.chk_logits:
+    lea     rdi, [rel cmd_key_buf]
+    lea     rsi, [rel key_logits]
+    call    str_eq
+    test    eax, eax
+    jz      .chk_temp
+    lea     rdi, [rel cmd_val_buf]
+    call    parse_u64
+    mov     [rel opt_logits], eax
+    jmp     .tok_lp
+
+%endif
 .chk_temp:
     lea     rdi, [rel cmd_key_buf]
     lea     rsi, [rel key_temp]
@@ -1486,10 +1965,21 @@ parse_cmdline:
     lea     rsi, [rel key_single_turn]
     call    str_eq
     test    eax, eax
-    jz      .tok_lp
+    jz      .chk_selftest
     lea     rdi, [rel cmd_val_buf]
     call    parse_u64
     mov     [rel opt_single_turn], eax
+    jmp     .tok_lp
+
+.chk_selftest:
+    lea     rdi, [rel cmd_key_buf]
+    lea     rsi, [rel key_selftest]
+    call    str_eq
+    test    eax, eax
+    jz      .tok_lp
+    lea     rdi, [rel cmd_val_buf]
+    call    parse_u64
+    mov     [rel opt_selftest], eax
     jmp     .tok_lp
 
 .done:
@@ -1529,19 +2019,31 @@ ban_q8:         db " Q8_0 (", 0
 ban_mod_at:     db " MiB @ 0x", 0
 ban_mod_lyr:    db ", ", 0
 ban_mod_ctx:    db "L, ctx=", 0
+%ifdef QWEN35
+ban_qwen35:     db "Qwen3.5-2B", 0
+%endif
 
 msg_prompt_lbl: db "Prompt: ", 0
-msg_repl_help:  db "Interactive Bare-Metal Chat (/more, /clear, /think, /nothink, /bench, /halt, /reboot, /help)", 10
+msg_repl_help:  db "Interactive Bare-Metal Chat (/status, /more, /clear, /think, /nothink, /bench, /halt, /reboot, /help)", 10
                 db "Ctrl-R or a serial BREAK reboots at any time, even mid-generation", 10, 0
 msg_repl_prompt: db 10, "asm-llm> ", 0
 msg_chat_cleared: db "[chat] history cleared (ctx=0/", 0
 msg_cut_hint:   db "[cut at max_tokens - type /more to continue this reply]", 10, 0
 msg_more_none:  db "[chat] nothing to continue (only a reply cut at max_tokens, as the last turn)", 10, 0
 msg_ctx_full:   db "[chat] context full, resetting KV-cache", 10, 0
+msg_shift1:     db "[chat] context full: dropped the oldest ", 0
+msg_shift2:     db " turn(s), ", 0
+msg_shift3:     db " tokens kept", 10, 0
 msg_think_on:   db "[mode] think=1 (Qwen3 reasoning enabled)", 10, 0
 msg_think_off:  db "[mode] think=0 (direct answer mode)", 10, 0
 msg_poweroff:   db "Powering off bare-metal VM...", 10, 0
 msg_reboot:     db "Rebooting...", 10, 0
+msg_heap_base:    db "HEAP BASE: 0x", 0
+msg_heap_end:     db " | HEAP END: 0x", 0
+msg_highmem_pass: db "HIGHMEM TEST: PASS | Address: 0x", 0
+msg_highmem_fail: db "HIGHMEM TEST: FAIL (no usable/testable RAM above 4 GiB)", 10, 0
+msg_alloc_test_pass: db "ALLOC TEST: PASS | Address: 0x", 0
+msg_alloc_test_fail: db "ALLOC TEST: FAIL (allocation/zero/read-write verification)", 10, 0
 
 msg_nl:         db 10, 0
 msg_comma:      db ","
@@ -1573,6 +2075,11 @@ cmd_reset:      db "/reset", 0
 cmd_think:      db "/think", 0
 cmd_nothink:    db "/nothink", 0
 cmd_bench:      db "/bench", 0
+cmd_status:     db "/status", 0
+msg_status:     db 'LLM_STATUS {"version":1,"ready":true,"cores":', 0
+msg_used:       db ',"context_used":', 0
+msg_capacity:   db ',"context_capacity":', 0
+msg_status_end: db '}', 10, 0
 cmd_help:       db "/help", 0
 cmd_more:       db "/more", 0
 
@@ -1582,11 +2089,31 @@ key_ctx:          db "ctx", 0
 key_threads:      db "threads", 0
 key_think:        db "think", 0
 key_raw:          db "raw", 0
+key_shift:        db "ctx_shift", 0
 key_shutdown:     db "shutdown", 0
 key_print_tokens: db "print_tokens", 0
+%ifdef QWEN35
+key_taps:         db "taps", 0
+key_logits:       db "logits", 0
+lg_pre:  db 10, "LG", 0
+lg_sp:   db " ", 0
+lg_col:  db ":", 0
+tap_l:   db "TAP l=", 0
+tap_E:   db "E", 0
+tap_F:   db "F", 0
+tap_p:   db " p=", 0
+tap_t:   db " t=", 0
+tap_sum: db " sum=", 0
+tap_abs: db " abs=", 0
+tap_sq:  db " sq=", 0
+tap_f8:  db " f8=", 0
+align 16
+d_absmask: dq 0x7FFFFFFFFFFFFFFF, 0
+%endif
 key_temp:         db "temp", 0
 key_topp:         db "topp", 0
 key_seed:         db "seed", 0
+key_selftest:     db "selftest", 0
 key_single_turn:  db "single_turn", 0
 
 %if AVX1
@@ -1599,8 +2126,13 @@ msg_err_avx2:   db "[FATAL] CPU lacks AVX2+FMA+XSAVE (use QEMU -cpu host)", 10, 
 msg_err_mb:     db "[FATAL] Invalid Multiboot 1 magic", 10, 0
 msg_err_mod:    db "[FATAL] Missing .asmbin Multiboot module (pass -initrd model.asmbin)", 10, 0
 msg_err_magic:  db "[FATAL] Invalid .asmbin magic (expected ASML)", 10, 0
+%ifdef QWEN35
+msg_err_oom:    db "[FATAL] Not enough free physical RAM (use -m 2G, or -m 4G for the 2B model)", 10, 0
+msg_err_model:  db "[FATAL] model_init failed (arena OOM, or bad header / not .asmbin v3)", 10, 0
+%else
 msg_err_oom:    db "[FATAL] Not enough free physical RAM (use -m 2G)", 10, 0
 msg_err_model:  db "[FATAL] model_init failed (arena OOM or bad header)", 10, 0
+%endif
 
 ; ============================================================================
 ; Kernel State (.bss)
@@ -1613,6 +2145,7 @@ g_mod_size:       resq 1
 g_active_cores:   resq 1
 g_chat_pos:       resq 1
 g_trunc_pos:      resq 1
+opt_shift:        resq 1
 g_continue:       resd 1
 
 opt_max_tok:      resq 1
@@ -1626,6 +2159,11 @@ opt_raw:          resd 1
 opt_single_turn:  resd 1
 opt_shutdown:     resd 1
 opt_print_toks:   resd 1
+opt_selftest:     resd 1
+%ifdef QWEN35
+opt_taps:         resd 1
+opt_logits:       resd 1
+%endif
 opt_has_prompt:   resd 1
 cur_show_ttft:    resd 1
 

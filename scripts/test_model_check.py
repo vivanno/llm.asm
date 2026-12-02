@@ -7,7 +7,8 @@
 Builds a small valid .asmbin (dim 32, 1 layer, zero weights, ~14 MB) in a
 temporary directory, then damages one header or tokenizer field at a time:
 every damaged file must be refused with exit 2 and its own error line, and
-the undamaged v1 and v2 files must load and run.
+the undamaged v1 and v2 files, tied and untied (lm_head at header offset
+112, after the final norm), must load and run.
 """
 
 from pathlib import Path
@@ -40,7 +41,8 @@ TOK = {
 
 MSG_SHORT = "error: model file is shorter than the 128-byte .asmbin header\n"
 MSG_TRUNC = "error: model file is shorter than its header says (truncated or incomplete copy)\n"
-MSG_UNTIED = "error: model stores an untied lm_head (header off_lm_head), which is not supported\n"
+MSG_TIEDHEAD = "error: model header sets both tied embeddings and an lm_head offset\n"
+MSG_LMHEAD = "error: lm_head offset (header off_lm_head) is not 64-byte aligned or points into the header\n"
 MSG_NOHEAD = "error: model header has neither tied embeddings nor an lm_head\n"
 MSG_RANGE = "error: a tensor in the model header lies outside the file\n"
 MSG_TOKHDR = "error: tokenizer section header lies outside the file\n"
@@ -89,6 +91,20 @@ def make_asmbin(version):
     return data
 
 
+def make_untied(version):
+    """The same file with an untied lm_head [vocab, dim] appended at the end
+    (as the exporter writes it): tied flag clear, off_lm_head set."""
+    data = make_asmbin(version)
+    shift = 4 if version == 2 else 3
+    off_lm_head = len(data)
+    size = align64(off_lm_head + VOCAB * (DIM + (DIM >> shift)))
+    data += bytes(size - off_lm_head)
+    flags = get(data, *HDR["flags"]) & ~1
+    for name, value in (("flags", flags), ("off_lm_head", off_lm_head), ("file_size", size)):
+        struct.pack_into(HDR[name][1], data, HDR[name][0], value)
+    return data
+
+
 def get(data, at, fmt):
     return struct.unpack_from(fmt, data, at)[0]
 
@@ -100,6 +116,7 @@ class ModelCheckTests(unittest.TestCase):
         cls.addClassCleanup(cls.directory.cleanup)
         cls.path = Path(cls.directory.name) / "model.asmbin"
         cls.base = {version: bytes(make_asmbin(version)) for version in (1, 2)}
+        cls.untied = {version: bytes(make_untied(version)) for version in (1, 2)}
         cls.size = len(cls.base[2])
         cls.off_tok = get(cls.base[2], *HDR["off_tokenizer"])
         cls.tok_room = cls.size - cls.off_tok
@@ -111,8 +128,8 @@ class ModelCheckTests(unittest.TestCase):
             capture_output=True, timeout=30,
         )
 
-    def refused(self, message, edit=None, version=2, truncate=None):
-        data = bytearray(self.base[version])
+    def refused(self, message, edit=None, version=2, truncate=None, base=None):
+        data = bytearray((base or self.base)[version])
         if edit:
             edit(data)
         result = self.run_model(data[:truncate])
@@ -146,18 +163,42 @@ class ModelCheckTests(unittest.TestCase):
         self.refused(MSG_TRUNC, truncate=256)
         self.refused(MSG_TRUNC, truncate=self.size - 1)
 
-    def test_lm_head(self):
-        # off_lm_head 0 with the tied flag is the accepted case (test_valid_files_load)
+    def test_untied_files_load(self):
         for version in (1, 2):
             with self.subTest(version=version):
-                self.refused(MSG_UNTIED, self.header("off_lm_head", self.size - 4096), version)
-        self.refused(MSG_UNTIED, self.header("off_lm_head", U64))
+                result = self.run_model(self.untied[version])
+                self.assertEqual(result.returncode, 0, result.stderr)
 
-        def untied_flag(data):
-            self.header("flags", 2 | 4)(data)
-            self.header("off_lm_head", self.size - 4096)(data)
-        self.refused(MSG_UNTIED, untied_flag)
+    def test_lm_head(self):
+        # off_lm_head 0 with the tied flag is the accepted case (test_valid_files_load);
+        # a tied file must not also name an lm_head
+        for version in (1, 2):
+            with self.subTest(version=version):
+                self.refused(MSG_TIEDHEAD, self.header("off_lm_head", self.size - 4096), version)
+        self.refused(MSG_TIEDHEAD, self.header("off_lm_head", U64))
+        # untied flag without an lm_head offset
         self.refused(MSG_NOHEAD, self.header("flags", 2 | 4))
+        self.refused(MSG_NOHEAD, self.header("off_lm_head", 0), base=self.untied)
+
+    def test_untied_lm_head_offset(self):
+        for version in (1, 2):
+            base = self.untied[version]
+            size = len(base)
+            off = get(base, *HDR["off_lm_head"])
+            # misaligned, or inside the 128-byte header
+            for value in (off + 8, off - 1, 1, 63, 64, U64):
+                with self.subTest(version=version, off_lm_head=value):
+                    self.refused(MSG_LMHEAD, self.header("off_lm_head", value), version, base=self.untied)
+            # aligned, but [off, off + vocab * row) runs past the end of the file
+            for value in (off + 64, align64(size - 1), size, size + 64, 1 << 62, 1 << 63, U64 - 63):
+                with self.subTest(version=version, off_lm_head=value):
+                    self.refused(MSG_RANGE, self.header("off_lm_head", value), version, base=self.untied)
+            # lm_head missing from the file: cut short (the header still says
+            # the full size), or cut short with file_size matching the cut
+            with self.subTest(version=version, cut="truncated"):
+                self.refused(MSG_TRUNC, version=version, truncate=off, base=self.untied)
+            with self.subTest(version=version, cut="file_size"):
+                self.refused(MSG_RANGE, self.header("file_size", off), version, truncate=off, base=self.untied)
 
     def test_sections_outside_file(self):
         for name, length in (("off_embed", VOCAB * 34), ("off_layers", 0), ("off_final_norm", DIM * 4)):

@@ -30,6 +30,7 @@ extern sample_top_p
 extern tp_init
 extern tp_shutdown
 extern tok_build_chat_prompt
+extern g_tok_pretok
 extern tok_write_stdout
 extern model_init
 extern g_model_err
@@ -330,8 +331,17 @@ _start:
     lea     rsi, [rel flg_chat]
     call    str_eq
     test    eax, eax
-    jz      .chk_help
+    jz      .chk_pretok
     mov     dword [rel opt_chat], 1
+    jmp     .arg_next
+
+.chk_pretok:
+    mov     rdi, r14
+    lea     rsi, [rel flg_pretok]
+    call    str_eq
+    test    eax, eax
+    jz      .chk_help
+    mov     qword [rel g_tok_pretok], 1
     jmp     .arg_next
 
 .chk_help:
@@ -1078,6 +1088,7 @@ flg_dump:       db "--dump-logits", 0
 flg_ptoks:      db "--print-tokens", 0
 flg_dumpx:      db "--dump-x", 0
 flg_chat:       db "--chat", 0
+flg_pretok:     db "--pretok", 0
 flg_h:          db "-h", 0
 flg_help:       db "--help", 0
 
@@ -1139,6 +1150,7 @@ msg_usage:
     db "  --seed <uint>        PRNG seed for sampling (default: 42)", 10
     db "  --dump-logits <path> Dump float32 prefill logits to file", 10
     db "  --dump-x <path>      Dump per-layer hidden states for debugging", 10
+    db "  --pretok             Split the prompt like the Qwen tokenizer before BPE", 10
     db "  --print-tokens       Print prompt & generated token IDs to stderr", 10, 0
 
 section .bss

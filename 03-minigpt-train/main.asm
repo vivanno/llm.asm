@@ -257,6 +257,15 @@ _start:
     test    al, 15
     jnz     .err_shape
 
+    ; The dump helpers build <dir>/<file> in 512-byte stack buffers
+    mov     rdi, [rel opt_dump_debug]
+    test    rdi, rdi
+    jz      .dump_path_ok
+    call    str_len
+    cmp     rax, 512 - 19               ; '/' + "final_weights.bin" + NUL
+    ja      .err_dump_path
+.dump_path_ok:
+
     ; Set RNG seed (must be non-zero for xorshift64*)
     mov     rax, [rel opt_seed]
     test    rax, rax
@@ -769,6 +778,13 @@ _start:
     mov     edi, 7
     call    sys_exit_group
 
+.err_dump_path:
+    mov     edi, 2
+    lea     rsi, [rel msg_err_dump_path]
+    call    write_cstr
+    mov     edi, 8
+    call    sys_exit_group
+
 ; ============================================================================
 ; DATASET LOADER, VOCAB DISCOVERY, BATCH SAMPLER & VAL EVAL
 ; ============================================================================
@@ -1169,6 +1185,34 @@ load_checkpoint:
     mov     [rbx + TRN_RMS_EPS], eax
     mov     eax, [r14 + CHDR_ROPE_THETA]
     mov     [rbx + TRN_ROPE_THETA], eax
+
+    ; Refuse a header save_checkpoint cannot write: V outside the 256-entry
+    ; byte tables, T = 0, or a shape the command line rejects
+    mov     rax, [rbx + TRN_VOCAB]
+    dec     rax
+    cmp     rax, 255
+    ja      .err_unmap
+    cmp     qword [rbx + TRN_SEQ], 0
+    je      .err_unmap
+    mov     rax, [rbx + TRN_DIM]
+    test    rax, rax
+    jz      .err_unmap
+    test    al, 15
+    jnz     .err_unmap
+    mov     rcx, [rbx + TRN_HEADS]
+    test    rcx, rcx
+    jz      .err_unmap
+    xor     edx, edx
+    div     rcx
+    test    rdx, rdx
+    jnz     .err_unmap
+    test    al, 15
+    jnz     .err_unmap
+    mov     rax, [rbx + TRN_HIDDEN]
+    test    rax, rax
+    jz      .err_unmap
+    test    al, 15
+    jnz     .err_unmap
 
     ; Copy 512B vocab tables
     lea     rdi, [rbx + TRN_ID_TO_BYTE]
@@ -1906,6 +1950,7 @@ msg_err_ckpt:      db "error: failed to load checkpoint", 10, 0
 msg_err_save:      db "error: failed to save checkpoint", 10, 0
 msg_err_oom:       db "error: mmap arena allocation failed", 10, 0
 msg_err_shape:     db "error: --dim, --hidden and head_dim must be multiples of 16, and --heads must divide --dim", 10, 0
+msg_err_dump_path: db "error: --dump-debug path is longer than 493 bytes", 10, 0
 
 msg_usage:
     db "asm-gpt-train (100% pure x86-64 AVX2/FMA Mini-GPT trainer & sampler, zero libc)", 10

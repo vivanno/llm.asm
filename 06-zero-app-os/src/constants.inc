@@ -5,11 +5,17 @@
 
 ; --- Multiboot 1 ---
 %define MB_HEADER_MAGIC     0x1BADB002
-%define MB_HEADER_FLAGS     0x00000003      ; PAGE_ALIGN | MEMORY_INFO
+%define MB_HEADER_FLAGS     0x00000007      ; PAGE_ALIGN | MEMORY_INFO | VIDEO_MODE
 %define MB_HEADER_CHECKSUM  (-(MB_HEADER_MAGIC + MB_HEADER_FLAGS))
 %define MB_BOOTLOADER_MAGIC 0x2BADB002
 %define MBI_FLAGS           0
 %define MBI_CMDLINE         16
+%define MBI_FB_ADDR         88              ; uint64 (valid when MBI flags bit 12 is set)
+%define MBI_FB_PITCH        96
+%define MBI_FB_WIDTH        100
+%define MBI_FB_HEIGHT       104
+%define MBI_FB_BPP          108             ; uint8
+%define MBI_FB_TYPE         109             ; uint8: 1 = direct RGB
 
 ; --- GDT Selectors ---
 %define SEL_KCODE           0x08

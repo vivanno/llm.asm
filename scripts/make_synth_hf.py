@@ -224,10 +224,11 @@ def tensor_list(sh, lm_head):
     return t
 
 
-def tensor_chunks(name, shape, dtype, seed, rows_per=8192):
+def tensor_chunks(name, shape, dtype, seed, untied=False, rows_per=8192):
     """Deterministic data of one tensor, yielded in row blocks (bounded RAM).
-    lm_head.weight reproduces embed_tokens (tied)."""
-    src = "model.embed_tokens.weight" if name == "lm_head.weight" else name
+    lm_head.weight reproduces embed_tokens (tied) unless untied, where it is
+    its own random matrix (as in Qwen3-8B)."""
+    src = "model.embed_tokens.weight" if name == "lm_head.weight" and not untied else name
     M = shape[0]
     K = shape[1] if len(shape) > 1 else 1
     for r0 in range(0, M, rows_per):
@@ -245,7 +246,7 @@ def tensor_chunks(name, shape, dtype, seed, rows_per=8192):
             yield x.astype("<f4").tobytes()
 
 
-def write_shards(out, tensors, n_shards, dtype, seed, index):
+def write_shards(out, tensors, n_shards, dtype, seed, index, untied=False):
     esize = 4 if dtype == "F32" else 2
     sizes = [int(np.prod(s)) * esize for _, s in tensors]
     total = sum(sizes)
@@ -270,7 +271,7 @@ def write_shards(out, tensors, n_shards, dtype, seed, index):
             f.write(struct.pack("<Q", len(hb)))
             f.write(hb)
             for name, shape, _ in g:
-                for chunk in tensor_chunks(name, shape, dtype, seed):
+                for chunk in tensor_chunks(name, shape, dtype, seed, untied):
                     f.write(chunk)
     if n_shards > 1 and index:
         with open(os.path.join(out, "model.safetensors.index.json"), "w") as f:
@@ -284,7 +285,7 @@ def main():
     ap.add_argument("--shards", type=int, default=1)
     ap.add_argument("--no-index", action="store_true", help="sharded, but no model.safetensors.index.json")
     ap.add_argument("--lm-head", action="store_true", help="also store lm_head.weight (equal to embed_tokens)")
-    ap.add_argument("--untied", action="store_true", help="tie_word_embeddings false (+ lm_head.weight)")
+    ap.add_argument("--untied", action="store_true", help="tie_word_embeddings false (+ lm_head.weight, distinct from embed_tokens)")
     ap.add_argument("--dtype", default="BF16", choices=["BF16", "F16", "F32"])
     ap.add_argument("--merges", default="string", choices=["string", "list"], help="tokenizer.json merges style")
     ap.add_argument("--seed", type=int, default=20261129)
@@ -306,7 +307,7 @@ def main():
         json.dump(cfg, f, indent=2)
     with open(os.path.join(a.out, "tokenizer.json"), "w", encoding="utf-8") as f:
         json.dump(make_tokenizer(a.merges), f, ensure_ascii=False)
-    write_shards(a.out, tensor_list(sh, a.lm_head or a.untied), a.shards, a.dtype, a.seed, not a.no_index)
+    write_shards(a.out, tensor_list(sh, a.lm_head or a.untied), a.shards, a.dtype, a.seed, not a.no_index, a.untied)
     print(f"wrote {a.out} (shape {a.shape}, {a.shards} shard(s), {a.dtype})", file=sys.stderr)
 
 

@@ -15,6 +15,8 @@ default rel
 %include "constants.inc"
 
 extern g_boot_tsc
+extern g_mb_magic
+extern g_mb_info
 extern g_abi_page
 
 section .text
@@ -210,6 +212,34 @@ fb_init:
     push    rbx
     push    r12
 
+    ; Framebuffer from the boot loader (UEFI GOP via GRUB, or VBE on BIOS): used when it is
+    ; exactly the 1024x768x32 direct-RGB layout the rest of the kernel is written for and
+    ; lies inside the identity-mapped range. Otherwise fall back to the Bochs VGA card.
+    cmp     dword [rel g_mb_magic], MB_BOOTLOADER_MAGIC
+    jne     .pci_scan
+    mov     eax, [rel g_mb_info]
+    test    eax, eax
+    jz      .pci_scan
+    test    dword [rax + MBI_FLAGS], (1 << 12)
+    jz      .pci_scan
+    cmp     byte [rax + MBI_FB_TYPE], 1
+    jne     .pci_scan
+    cmp     byte [rax + MBI_FB_BPP], 32
+    jne     .pci_scan
+    cmp     dword [rax + MBI_FB_WIDTH], FB_WIDTH
+    jne     .pci_scan
+    cmp     dword [rax + MBI_FB_HEIGHT], FB_HEIGHT
+    jne     .pci_scan
+    cmp     dword [rax + MBI_FB_PITCH], FB_WIDTH * 4
+    jne     .pci_scan
+    mov     r12, [rax + MBI_FB_ADDR]
+    mov     rcx, 0x2FFD00000            ; 12 GiB identity map minus the 3 MiB framebuffer
+    cmp     r12, rcx
+    ja      .pci_scan
+    mov     [rel g_lfb_phys], r12
+    jmp     .console_init
+
+.pci_scan:
     ; Scan PCI bus 0, dev 0..31 for Bochs VGA (vendor 0x1234, device 0x1111)
     mov     r12, 0xFD000000             ; safe fallback for QEMU i440fx
     xor     ebx, ebx
@@ -275,6 +305,7 @@ fb_init:
     mov     si, VBE_DISPI_ENABLED | VBE_DISPI_LFB_ENABLED
     call    bga_write
 
+.console_init:
     ; Initialize FB console state
     mov     dword [rel fbc_col], 0
     mov     dword [rel fbc_row], 0

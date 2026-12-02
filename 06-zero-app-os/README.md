@@ -3,7 +3,7 @@
 > **0 preinstalled apps. 0 GB disk. 0 lines of C. 0 `gcc` calls. 115,160 bytes of handwritten x86-64 NASM that boots a 2.5B LLM on bare-metal CPU, writes playable x86-64 assembly apps at runtime, and self-heals Ring-0 `#PF`/`#UD` faults in ~0.3s.**
 
 - **Pre-trained weights (`BF16`, `Q8_0` GGUF, bare-metal NVDIMM `.zappm`) + ready-to-boot 12 MB ISO:** [`huggingface.co/alesha-pro/I-Deleted-Linux-ZeroApp-2B`](https://huggingface.co/alesha-pro/I-Deleted-Linux-ZeroApp-2B)
-- **Kernel ELF:** `115,160` bytes (`113 KB`) across `19,138` lines of handwritten x86-64 NASM (`src/*.asm`, `src/*.inc`)
+- **Kernel ELF:** `115,160` bytes (`113 KB`) across `19,341` lines of handwritten x86-64 NASM (`src/*.asm`, `src/*.inc`)
 - **Base model:** `openbmb/MiniCPM5-2B` fine-tuned with SFT + 120-step live QEMU KVM GRPO + `v2.1` arcade pass
 
 ---
@@ -56,6 +56,8 @@ qemu-system-x86_64 -enable-kvm -cpu host \
 ```
 
 To boot through GRUB2 instead of `-kernel`, replace `-kernel build/zero-app-os.elf` with `-cdrom build/zero-app-os.iso`.
+
+**Real hardware / UEFI:** write the ISO to a USB stick (`dd if=build/zero-app-os.iso of=/dev/sdX bs=4M conv=fsync`) and boot it in UEFI or BIOS mode. GRUB hands the kernel a linear framebuffer through the Multiboot header (the firmware's GOP on UEFI, a VBE mode on BIOS), and `fb_init` uses it when it is exactly 1024x768, 32 bpp, pitch 4096. Otherwise, and with `-kernel` under QEMU, it programs the Bochs VGA card as before. Model weights are found as a Multiboot module or an NVDIMM. GRUB often cannot find one contiguous 2.5 GiB block below 4 GiB (`error: out of memory`), so `scripts/mkiso.sh` bundles a model larger than `ZAPP_CHUNK_MB` (default 512) MiB as several modules, and the kernel maps them back into one contiguous range (up to 3 GiB).
 
 ### 3. Boot on Proxmox VE (Diskless VM, 0 GB Storage)
 

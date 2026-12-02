@@ -91,6 +91,10 @@ default rel
 ; ----------------------------------------------------------------------------
 ; External Symbols (Kernel / Drivers / Sandbox / UASM / SMP / LLM / Demos)
 ; ----------------------------------------------------------------------------
+extern pml4_table
+extern pdpt_win
+extern pd_win
+extern pt_win
 extern g_mb_magic
 extern g_mb_info
 extern g_user_code_buf
@@ -170,6 +174,9 @@ section .bss
 alignb 16
 g_model_size:   resq 1
 g_model_phys:   resq 1
+g_model_virt:   resq 1                  ; model window VA when the model came as several modules
+g_win_lo:       resq 1                  ; lowest / highest physical address those modules cover
+g_win_hi:       resq 1
 g_arena_phys:   resq 1
 g_ai_ready:     resb 1
 g_patch_mode:   resb 1
@@ -2207,6 +2214,122 @@ find_safe_arena_512mb:
     ret
 
 ; ----------------------------------------------------------------------------
+; uint64 zapp_map_model_chunks(mods in rdi, first in esi, count in edx, total in rcx)
+; The model is split over the Multiboot modules first .. count-1 (each chunk but the last a
+; multiple of 4096 bytes, each 4 KiB aligned). Maps them back to back at WIN_BASE (PML4[2])
+; with 4 KiB pages. Returns WIN_BASE, or 0 if the layout is unusable. Sets g_win_lo/hi.
+; ----------------------------------------------------------------------------
+%define WIN_BASE        0x0000010000000000
+%define WIN_MAX_BYTES   (3 << 30)
+
+zapp_map_model_chunks:
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    mov     r8, rcx                     ; bytes still to map
+    mov     rax, WIN_MAX_BYTES
+    cmp     rcx, rax
+    ja      .fail
+    xor     r9d, r9d                    ; page table entries written
+    lea     r10, [rel pt_win]
+    mov     r11d, esi                   ; module index
+    mov     r14d, edx
+    mov     r12, -1                     ; lowest start
+    xor     r13d, r13d                  ; highest end
+.chunk:
+    test    r8, r8
+    jz      .built
+    cmp     r11d, r14d
+    jae     .fail                       ; ran out of modules
+    mov     eax, r11d
+    shl     rax, 4
+    mov     ecx, [rdi + rax]            ; start
+    mov     edx, [rdi + rax + 4]        ; end
+    test    ecx, 0xFFF
+    jnz     .fail
+    sub     rdx, rcx                    ; size
+    jbe     .fail
+    cmp     rcx, r12
+    cmovb   r12, rcx
+    lea     rax, [rcx + rdx]
+    cmp     rax, r13
+    cmova   r13, rax
+    mov     rsi, rdx
+    cmp     rsi, r8
+    cmova   rsi, r8                     ; bytes used from this module
+    cmp     rsi, r8
+    jae     .pages                      ; last chunk: any size
+    test    esi, 0xFFF
+    jnz     .fail                       ; a middle chunk must end on a page boundary
+.pages:
+    mov     rax, rsi
+    add     rax, 0xFFF
+    shr     rax, 12
+    sub     r8, rsi
+.pte:
+    mov     rdx, rcx
+    or      rdx, 3                      ; P | RW, supervisor only
+    mov     [r10 + r9*8], rdx
+    inc     r9
+    add     rcx, 4096
+    dec     rax
+    jnz     .pte
+    inc     r11d
+    jmp     .chunk
+.built:
+    lea     rax, [r9 + 511]
+    shr     rax, 9                      ; page tables used
+    lea     rsi, [rel pd_win]
+    lea     rdx, [rel pt_win]
+    xor     ecx, ecx
+.pd:
+    cmp     rcx, rax
+    jae     .pdpt
+    mov     r15, rcx
+    shl     r15, 12
+    add     r15, rdx
+    or      r15, 3
+    mov     [rsi + rcx*8], r15
+    inc     rcx
+    jmp     .pd
+.pdpt:
+    lea     rax, [rax + 511]
+    shr     rax, 9                      ; GiB covered
+    lea     rsi, [rel pdpt_win]
+    lea     rdx, [rel pd_win]
+    xor     ecx, ecx
+.pdl:
+    cmp     rcx, rax
+    jae     .pml4
+    mov     r15, rcx
+    shl     r15, 12
+    add     r15, rdx
+    or      r15, 3
+    mov     [rsi + rcx*8], r15
+    inc     rcx
+    jmp     .pdl
+.pml4:
+    lea     rax, [rel pdpt_win]
+    or      rax, 3
+    lea     rsi, [rel pml4_table]
+    mov     [rsi + 16], rax             ; PML4[2]
+    mov     rax, cr3
+    mov     cr3, rax                    ; flush
+    mov     [rel g_win_lo], r12
+    mov     [rel g_win_hi], r13
+    mov     rax, WIN_BASE
+    jmp     .ret
+.fail:
+    xor     eax, eax
+.ret:
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    ret
+
+; ----------------------------------------------------------------------------
 ; void zapp_ai_init(void)
 ; ----------------------------------------------------------------------------
 zapp_ai_init:
@@ -2265,6 +2388,28 @@ zapp_ai_init:
     mov     r13d, [rsp + 12]        ; e
     sub     r13, r12                ; found_sz = e - s
     lea     r14, [rel str_src_mb]
+
+    ; Split model: the header says how big the whole model is. If this module is smaller,
+    ; the rest follows as further modules (GRUB cannot find one 2.5 GiB block below 4 GiB
+    ; on many machines). Map them back into one contiguous window.
+    mov     r8, PHYS_DIRECT_BASE
+    mov     rax, [r8 + r12 + ZMH_TOTAL_USED]
+    cmp     rax, r13
+    jbe     .model_checked          ; one module holds it all
+    mov     r13, rax                ; found_sz = whole model
+    mov     rdi, rbx                ; mods
+    mov     esi, [rsp + 8]          ; first module index
+    mov     edx, r15d               ; module count
+    mov     rcx, rax                ; total bytes
+    call    zapp_map_model_chunks
+    test    rax, rax
+    jnz     .split_ok
+    xor     r12d, r12d              ; stitching failed: behave as if no model was found
+    xor     r13d, r13d
+    lea     r14, [rel str_src_none]
+    jmp     .probe_nvdimm
+.split_ok:
+    mov     [rel g_model_virt], rax
     jmp     .model_checked
 
 .mb_mod_next:
@@ -2315,6 +2460,11 @@ zapp_ai_init:
 
     mov     rdi, r12
     lea     rsi, [r12 + r13]
+    cmp     qword [rel g_model_virt], 0
+    je      .arena_span
+    mov     rdi, [rel g_win_lo]     ; split model: avoid every module
+    mov     rsi, [rel g_win_hi]
+.arena_span:
     call    find_safe_arena_512mb
     mov     [rel g_arena_phys], rax
 
@@ -2345,8 +2495,12 @@ zapp_ai_init:
 
     ; zapp_llm_init(&g_llm, PA_TO_DIRECT(g_model_phys), PA_TO_DIRECT(g_arena_phys), zapp_smp_dispatch)
     lea     rdi, [rel g_llm]
+    mov     rsi, [rel g_model_virt]
+    test    rsi, rsi
+    jnz     .have_base
     mov     rsi, PHYS_DIRECT_BASE
     add     rsi, [rel g_model_phys]
+.have_base:
     mov     rdx, PHYS_DIRECT_BASE
     add     rdx, [rel g_arena_phys]
     lea     rcx, [rel zapp_smp_dispatch]
